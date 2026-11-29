@@ -30,4 +30,5 @@ workspaces; a page-supplied floor could weaken the check).
 
 - New macOS workspaces: 80 GiB sparse disk (`DARWIN_DEFAULT_DISK_GIB`); existing VMs are not resized.
 - Create host free-space check: 25 GiB on macOS (`MIN_FREE_DISK_BYTES_MAC`), 15 GiB on Windows (unchanged).
-- Windows: sizes are not enforced under WSL; engine free space is the smaller of the distro's disk and the host drive.
+- Windows: sizes are not enforced under WSL; engine free space is the smaller of the distro's disk and (host drive free + reusable), where reusable = max(0, the workspace's own `ext4.vhdx` size - guest used - 512 MiB overhead). Freeing space inside the disk file never shrinks it, so without that credit the host drive reading cannot move after Free up space. The file is found under the workspace's own home only; zero or several matches means no credit. The 512 MiB constant is a starting value, to be measured on a fresh fixture.
+- Low-space preflight results carry `free_bytes`, `floor_bytes`, `shortfall_bytes`. The dialog prints free and required at the coarsest precision that makes them differ, plus the shortfall. Free up space reports the measured change and never claims success on a zero change.

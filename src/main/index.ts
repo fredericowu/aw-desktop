@@ -404,7 +404,9 @@ async function reclaimSpace(id: string): Promise<{ status: number; body: Record<
   if (!setupSlot.claim()) return { status: 409, body: { error: "busy" } };
   try {
     const r = await local.runtime.reclaimImages(id);
-    return { status: 200, body: { ok: true, freed_bytes: r.freedBytes, message: reclaimedCopy(r.freedBytes) } };
+    const floor = local.runtime.engineFloor(id).bytes;
+    const shortfall = r.freeBytes === null ? 0 : Math.max(0, floor - r.freeBytes);
+    return { status: 200, body: { ok: true, freed_bytes: r.freedBytes, shortfall_bytes: shortfall, message: reclaimedCopy(r.freedBytes, shortfall) } };
   } catch (err) {
     void logFailure("reclaim_space", err);
     return { status: 500, body: { ok: false, error: "reclaim_failed", message: ENGINE_PREFLIGHT_COPY.reclaimFailed } };

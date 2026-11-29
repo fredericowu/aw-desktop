@@ -81,6 +81,9 @@ export function createEnginePreflight(now: () => number = Date.now): EnginePrefl
         return {
           ok: false,
           code: "engine_low_space",
+          free_bytes: storage.freeBytes,
+          floor_bytes: floor.bytes,
+          shortfall_bytes: floor.bytes - storage.freeBytes,
           message: enginePreflightMessage("engine_low_space", storage.freeBytes, floor.bytes),
           action: { kind: "free_up_space", label: ENGINE_PREFLIGHT_COPY.actions.free_up_space },
         };

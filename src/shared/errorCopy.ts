@@ -76,17 +76,47 @@ export const ENGINE_PREFLIGHT_COPY = {
   bannerAction: "Free up space",
   bannerWorking: "Freeing up space...",
   reclaimFailed: "Couldn't free up space. Try again, or copy details for support.",
+  bannerStillLow: "This workspace is still low on storage after freeing up space.",
 } as const;
 
-const gb = (bytes: number): string => `${Math.max(0, Math.floor(bytes / 1024 ** 3))} GB`;
+const GIB = 1024 ** 3;
+const MIB = 1024 ** 2;
+const down = (bytes: number, unit: number, dec: number): number => Math.floor(Math.max(0, bytes) / (unit / 10 ** dec)) / 10 ** dec;
+const up = (bytes: number, unit: number, dec: number): number => Math.ceil(Math.max(0, bytes) / (unit / 10 ** dec)) / 10 ** dec;
+
+/** Free and required figures for one sentence. Uses the coarsest precision (whole, 1 or 2 decimals of GB, then MB) at
+ * which the two still differ when rounded to nearest: free rounds DOWN and required rounds UP, so a blocked pair never renders equal.
+ * `shortfall` is rounded up at the same precision. */
+export function formatStoragePair(freeBytes: number, requiredBytes: number): { free: string; required: string; shortfall: string } {
+  const short = Math.max(0, requiredBytes - freeBytes);
+  for (const dec of [0, 1, 2]) {
+    // Move to a finer precision until the NEAREST roundings differ, so "43 GB and 44 GB" is never shown for 43.92 and 44.
+    const nearest = (b: number) => Math.round(b / (GIB / 10 ** dec));
+    if (nearest(freeBytes) !== nearest(requiredBytes) || requiredBytes <= freeBytes) {
+      return { free: `${down(freeBytes, GIB, dec).toFixed(dec)} GB`, required: `${up(requiredBytes, GIB, dec).toFixed(dec)} GB`, shortfall: `${up(short, GIB, dec).toFixed(dec)} GB` };
+    }
+  }
+  const f = down(freeBytes, MIB, 0);
+  const r = up(requiredBytes, MIB, 0);
+  return { free: `${f} MB`, required: `${r} MB`, shortfall: `${Math.max(1, up(short, MIB, 0))} MB` };
+}
 
 /** `freeBytes` and `floorBytes` are the measured free storage and the required minimum. */
 export function lowSpaceCopy(freeBytes: number, floorBytes: number): string {
-  return `This workspace has ${gb(freeBytes)} of storage left and apps need at least ${gb(floorBytes)} to install safely. Free up space, then try again.`;
+  const p = formatStoragePair(freeBytes, floorBytes);
+  return `This workspace has ${p.free} of storage left and apps need at least ${p.required} to install safely (about ${p.shortfall} more). Free up space, then try again.`;
 }
 
-export function reclaimedCopy(freedBytes: number): string {
-  return freedBytes >= 1024 ** 3 ? `Freed up ${gb(freedBytes)}.` : "Freed up space.";
+/** Message after Free up space, from the measured change in free storage. `shortfallBytes` > 0 means still below the floor.
+ * Never claims success on a zero (or sub-megabyte) change. */
+export function reclaimedCopy(freedBytes: number, shortfallBytes = 0): string {
+  const freed =
+    freedBytes >= GIB ? `Freed up ${down(freedBytes, GIB, 1).toFixed(1)} GB.`
+    : freedBytes >= MIB ? `Freed up ${down(freedBytes, MIB, 0)} MB.`
+    : "Nothing more could be freed.";
+  if (shortfallBytes <= 0) return freed;
+  const short = formatStoragePair(0, shortfallBytes).required;
+  return `${freed} Apps still need about ${short} more free storage to install.`;
 }
 
 export function enginePreflightMessage(code: EnginePreflightCode, freeBytes = 0, floorBytes = 0): string {

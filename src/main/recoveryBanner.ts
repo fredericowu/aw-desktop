@@ -51,7 +51,7 @@ export class RecoveryBanner {
   private current: BannerState = BANNER_HIDDEN;
   private spaceLow = false;
   /** The last Free up space click did not run (busy or failed); the banner says so until space is back. */
-  private reclaimFailed = false;
+  private reclaimOutcome: "none" | "failed" | "still_low" = "none";
   private freeing = false;
 
   constructor(private readonly deps: BannerDeps) {}
@@ -72,7 +72,7 @@ export class RecoveryBanner {
     if (sup.kind !== "hidden") return sup;
     if (this.freeing) return { kind: "low_space", text: ENGINE_PREFLIGHT_COPY.bannerWorking, working: true };
     if (!this.spaceLow) return BANNER_HIDDEN;
-    return { kind: "low_space", text: this.reclaimFailed ? ENGINE_PREFLIGHT_COPY.reclaimFailed : ENGINE_PREFLIGHT_COPY.banner, working: false };
+    return { kind: "low_space", text: this.reclaimOutcome === "failed" ? ENGINE_PREFLIGHT_COPY.reclaimFailed : this.reclaimOutcome === "still_low" ? ENGINE_PREFLIGHT_COPY.bannerStillLow : ENGINE_PREFLIGHT_COPY.banner, working: false };
   }
 
   /** A local workspace window opened (id) or closed (null). Syncs with the status it opens into. */
@@ -80,7 +80,7 @@ export class RecoveryBanner {
     this.openId = id;
     this.retrying = false;
     this.spaceLow = false;
-    this.reclaimFailed = false;
+    this.reclaimOutcome = "none";
     this.freeing = false;
     this.set(id ? this.compute(id) : BANNER_HIDDEN);
     if (id) void this.checkSpace();
@@ -100,7 +100,7 @@ export class RecoveryBanner {
     }
     if (this.openId !== id) return;
     this.spaceLow = low;
-    if (!low) this.reclaimFailed = false;
+    if (!low) this.reclaimOutcome = "none";
     this.set(this.compute(id));
   }
 
@@ -126,7 +126,7 @@ export class RecoveryBanner {
     this.freeing = false;
     if (this.openId !== id) return;
     this.spaceLow = low;
-    this.reclaimFailed = low && !started;
+    this.reclaimOutcome = !low ? "none" : started ? "still_low" : "failed";
     this.set(this.compute(id));
   }
 

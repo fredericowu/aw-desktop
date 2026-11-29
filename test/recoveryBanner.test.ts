@@ -113,7 +113,7 @@ describe("banner copy", () => {
 });
 
 describe("low-space banner (card 4265bf3b)", () => {
-  function mkSpace(opts: { low?: boolean | Error; reclaim?: () => Promise<boolean>; status?: SupervisedStatus | null } = {}) {
+  function mkSpace(opts: { low?: boolean | Error; reclaim?: () => Promise<boolean>; stillLow?: boolean; status?: SupervisedStatus | null } = {}) {
     const state = { low: opts.low ?? true, status: opts.status ?? ("running" as SupervisedStatus | null) };
     const renders: BannerState[] = [];
     const reclaims: string[] = [];
@@ -128,7 +128,7 @@ describe("low-space banner (card 4265bf3b)", () => {
       reclaim: async (id) => {
         reclaims.push(id);
         const r = await (opts.reclaim ?? (async () => true))();
-        if (r) state.low = false;
+        if (r && !opts.stillLow) state.low = false;
         return r;
       },
     });
@@ -187,6 +187,14 @@ describe("low-space banner (card 4265bf3b)", () => {
     expect(state.low).toBe(true);
     expect(b.state()).toEqual({ kind: "low_space", text: ENGINE_PREFLIGHT_COPY.reclaimFailed, working: false });
     expect(b.state()).toMatchObject({ working: false }); // the button stays so the user can try again
+  });
+  it("a reclaim that ran but left space low shows the still-low text, not the failure or the first prompt", async () => {
+    const { b, state } = mkSpace({ reclaim: async () => true, stillLow: true });
+    b.setOpen("w");
+    await tick();
+    await b.freeSpace();
+    expect(state.low).toBe(true);
+    expect(b.state()).toEqual({ kind: "low_space", text: ENGINE_PREFLIGHT_COPY.bannerStillLow, working: false });
   });
   it("no action when nothing is low or no window is open", async () => {
     const { b, reclaims } = mkSpace({ low: false });

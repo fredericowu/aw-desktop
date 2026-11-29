@@ -27,6 +27,10 @@ export type EnginePreflightAction = "free_up_space" | "restart_app" | "check_con
 export interface EnginePreflightResult {
   ok: boolean;
   code?: EnginePreflightCode;
+  /** engine_low_space only: the measured free storage, the required floor and the gap, in bytes. */
+  free_bytes?: number;
+  floor_bytes?: number;
+  shortfall_bytes?: number;
   /** Plain-language message when !ok (no engine wording). */
   message?: string;
   /** Plain-language corrective action when !ok. */
