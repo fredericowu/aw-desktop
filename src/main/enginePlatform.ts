@@ -38,6 +38,9 @@ export interface EnginePlatform {
   containerFlags(): string[];
   /** Whether the in-place core upgrade is available (Windows v1 defers it, PO decision 1). */
   readonly supportsUpgrade: boolean;
+  /** Script that replaces podman's generated /root/bootstrap inside the machine's distro before every `machine start`,
+   * or null when the platform needs no patch (macOS). Windows: start systemd in its own cgroup WITH controllers. */
+  readonly distroBootstrap: string | null;
   /** Applied when a caller gave no timeout. 0 = none. */
   readonly defaultTimeoutMs: number;
   /** Kill the whole process tree of a timed-out engine call (wsl.exe and proxy helpers outlive podman.exe). */
@@ -73,6 +76,7 @@ export const darwinPlatform: EnginePlatform = {
   distroDataRoot: "",
   containerFlags: () => [],
   supportsUpgrade: true,
+  distroBootstrap: null,
   defaultTimeoutMs: 0,
   treeKill: false,
 };
@@ -87,6 +91,19 @@ const hostVar = (host: HostEnv, ...names: string[]): string | undefined => {
 
 /** Windows win32 paths are joined by hand: the code under test may run on a POSIX host. */
 const wjoin = (...parts: string[]) => parts.join("\\");
+
+/** Replacement for podman's /root/bootstrap (podman 6.0.2: `ps -ef | grep -q systemd && exit 0`, then an unshared systemd).
+ * podman starts systemd from a WSL session, so it lands in the controller-less /non-systemd cgroup and rootless crun then
+ * fails every limit ("open memory.max", "controller pids is not available"). Here the root cgroup delegates cpu io memory
+ * pids, and the unshared child moves itself into a dedicated cgroup before exec'ing systemd, so systemd owns a subtree
+ * that has controllers. The "already running" guard is kept. Card 4275bf3b, design aw-desktop-windows-cgroup-delegation-v1. */
+export const WINDOWS_DISTRO_BOOTSTRAP = `#!/bin/bash
+ps -ef | grep -v grep | grep -q systemd && exit 0
+echo "+cpu +io +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null
+mkdir -p /sys/fs/cgroup/aw-engine 2>/dev/null
+nohup unshare --kill-child --fork --pid --mount --mount-proc --propagation shared sh -c 'echo 0 > /sys/fs/cgroup/aw-engine/cgroup.procs 2>/dev/null; exec /lib/systemd/systemd' >/dev/null 2>&1 &
+sleep 0.1
+`;
 
 export const windowsPlatform: EnginePlatform = {
   id: "win32",
@@ -127,6 +144,7 @@ export const windowsPlatform: EnginePlatform = {
   distroDataRoot: "/home/user/aw",
   // W0 Q2: rootless crun fails on every container with "controller 'pids' is not available" under WSL.
   containerFlags: () => ["--pids-limit", "0"],
+  distroBootstrap: WINDOWS_DISTRO_BOOTSTRAP,
   supportsUpgrade: false,
   // WSL can hang rather than fail (observed on the Surface): every engine call needs a ceiling.
   defaultTimeoutMs: 120_000,

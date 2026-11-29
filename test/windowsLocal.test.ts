@@ -522,3 +522,63 @@ describe("engine storage on windows (card 4265bf3b)", () => {
     expect((await runPreflight({ ...base, freeDiskBytes: 15 * GIB - 1 })).code).toBe("low_disk");
   });
 });
+
+describe("windows cgroup delegation (card 4275bf3b)", () => {
+  const noopFs: FsOps = { mkdirp() {}, writeFile() {}, readFile: () => null, isEmptyDir: () => true, rename() {}, listDir: () => [], exists: () => false, rmrf() {} };
+  const winEnvCfg = { ...win, env: undefined };
+  it("patches the distro bootstrap with wsl.exe, then starts the machine", async () => {
+    const calls: string[][] = [];
+    const rt = new LocalRuntime(winEnvCfg, { fs: noopFs, run: async (c, a) => { calls.push([c, ...a]); return ok(); } });
+    await rt.machineStart("localaaa");
+    const wsl = calls.findIndex((c) => /wsl\.exe$/i.test(c[0]));
+    const start = calls.findIndex((c) => c.slice(1).join(" ") === "machine start aw-localaaa");
+    expect(wsl).toBeGreaterThanOrEqual(0);
+    expect(wsl).toBeLessThan(start);
+    expect(calls[wsl].slice(1, 6)).toEqual(["-d", "podman-aw-localaaa", "-u", "root", "--"]);
+    const b64 = calls[wsl][calls[wsl].length - 1].match(/echo (\S+) \| base64 -d/)![1];
+    const script = Buffer.from(b64, "base64").toString("utf8");
+    expect(script).toBe(windowsPlatform.distroBootstrap);
+    expect(script).toContain("+cpu +io +memory +pids");
+    expect(script).toContain("/sys/fs/cgroup/aw-engine/cgroup.procs");
+    expect(script).toMatch(/grep -q systemd && exit 0/); // podman's already-running guard is kept
+  });
+  it("still starts when the patch fails", async () => {
+    const calls: string[] = [];
+    const rt = new LocalRuntime(winEnvCfg, {
+      fs: noopFs,
+      run: async (c, a) => { calls.push(a.join(" ")); return /wsl\.exe$/i.test(c) ? { code: 1, stdout: "", stderr: "boom" } : ok(); },
+    });
+    await rt.machineStart("localaaa");
+    expect(calls).toContain("machine start aw-localaaa");
+  });
+  it("macOS never touches wsl.exe", async () => {
+    expect(darwinPlatform.distroBootstrap).toBeNull();
+    const rt = new LocalRuntime({ ...win, platform: darwinPlatform }, { fs: noopFs, run: async () => ok() });
+    expect(await rt.patchDistroBootstrap("localaaa")).toBe(false);
+  });
+  it("a running machine without memory/pids controllers is stopped once and started again", async () => {
+    const calls: string[] = [];
+    const rt = new LocalRuntime(winEnvCfg, {
+      fs: noopFs,
+      run: async (_c, a) => {
+        const j = a.join(" ");
+        calls.push(j);
+        if (j.includes("machine list") && j.includes("Running")) return ok("aw-localaaa true");
+        if (j.includes("machine list")) return ok("aw-localaaa");
+        if (j.includes("CgroupControllers")) return ok("[]");
+        return ok();
+      },
+    });
+    expect(await rt.engineHasControllers("localaaa")).toBe(false);
+    await rt.start(mkWs("localaaa")).catch(() => undefined);
+    const stop = calls.indexOf("machine stop aw-localaaa");
+    expect(stop).toBeGreaterThanOrEqual(0);
+    expect(calls.indexOf("machine start aw-localaaa")).toBeGreaterThan(stop);
+  });
+  it("reads a controller list with memory and pids as fine, and an unanswering engine as unknown (fine)", async () => {
+    const good = new LocalRuntime(winEnvCfg, { fs: noopFs, run: async () => ok("[cpu io memory pids]") });
+    expect(await good.engineHasControllers("localaaa")).toBe(true);
+    const down = new LocalRuntime(winEnvCfg, { fs: noopFs, run: async () => ({ code: 125, stdout: "", stderr: "down" }) });
+    expect(await down.engineHasControllers("localaaa")).toBe(true);
+  });
+});
