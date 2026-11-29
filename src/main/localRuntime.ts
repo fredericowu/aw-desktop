@@ -500,6 +500,8 @@ export interface StartOptions {
 
 export class LocalRuntime {
   private readonly run: Runner;
+  /** Workspaces already restarted once in this process to pick up the cgroup patch. */
+  private readonly controllerRestarted = new Set<string>();
   private readonly fs: FsOps;
   private readonly status: (url: string) => Promise<number>;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -621,6 +623,38 @@ export class LocalRuntime {
     this.prepare(id);
     await this.machineCmd(id, machineInitArgs(this.cfg, id), 600_000);
   }
+  /** Name of the WSL distro podman created for this workspace's machine. */
+  private distroName(id: string): string {
+    return `podman-${machineName(id)}`;
+  }
+  /** Windows: replace podman's /root/bootstrap in the (stopped or running) distro so systemd gets a cgroup with
+   * controllers (EnginePlatform.distroBootstrap). Idempotent and never fatal: if it cannot be applied the machine
+   * still starts and only limits are affected. Reaches the distro with wsl.exe because `machine ssh` needs it up. */
+  async patchDistroBootstrap(id: string): Promise<boolean> {
+    const script = this.plat.distroBootstrap;
+    if (!script) return false;
+    const env = podmanEnv(this.cfg, id);
+    const root = env["SystemRoot"] ?? env["windir"] ?? "C:\\Windows";
+    const b64 = Buffer.from(script, "utf8").toString("base64");
+    const cmd = `echo ${b64} | base64 -d > /root/bootstrap.new && chmod 755 /root/bootstrap.new && mv /root/bootstrap.new /root/bootstrap`;
+    try {
+      const r = await this.run(`${root}\\System32\\wsl.exe`, ["-d", this.distroName(id), "-u", "root", "--", "sh", "-c", cmd], { env, timeoutMs: 60_000 });
+      return r.code === 0;
+    } catch {
+      return false;
+    }
+  }
+  /** True when the running engine reports memory and pids control (rootless podman `info`). Unknown (engine not
+   * answering) reads as true: only a positive "controllers missing" answer justifies a restart. */
+  async engineHasControllers(id: string): Promise<boolean> {
+    try {
+      const r = await this.pm(id, ["info", "--format", "{{.Host.CgroupControllers}}"], 30_000);
+      const out = r.stdout.trim();
+      return /memory/.test(out) && /pids/.test(out);
+    } catch {
+      return true;
+    }
+  }
   async machineStart(id: string): Promise<void> {
     const p = this.prepare(id); // /tmp is wiped on reboot: TMPDIR must exist at every start
     // gvproxy >= 0.9.0 no longer removes a leftover socket before listening, so a socket left by a
@@ -629,7 +663,12 @@ export class LocalRuntime {
     // workspace's own TMPDIR, so only its own sockets are touched.
     const n = machineName(id);
     for (const sock of [`${n}-gvproxy.sock`, `${n}-api.sock`, `${n}.sock`]) this.fs.rmrf(join(p.tmp, "podman", sock));
+    const patched = await this.patchDistroBootstrap(id);
     await this.machineCmd(id, ["machine", "start", machineName(id)], 300_000);
+    // The bootstrap runs systemd in the plain cgroup if the move fails (the workspace still starts, by design), so say so.
+    if (this.plat.distroBootstrap && !(await this.engineHasControllers(id))) {
+      console.warn(`[localRuntime] ${machineName(id)}: engine has no memory/pids control after start (bootstrap patched: ${patched}); container limits will not be enforced`);
+    }
   }
   async machineStop(id: string): Promise<void> {
     await this.machineCmd(id, ["machine", "stop", machineName(id)], 120_000);
@@ -877,6 +916,20 @@ export class LocalRuntime {
         // an already-dead VM can fail to stop; machineStart reports the real failure if it is still broken
       }
       running = false;
+    }
+    if (running && this.plat.distroBootstrap && !this.controllerRestarted.has(id) && !(await this.engineHasControllers(id))) {
+      // A machine started before the cgroup patch has systemd in a controller-less cgroup: one stop/start picks it up.
+      // Only when the patch is confirmed installed (the distro is up, so wsl.exe can reach it), and at most once per
+      // process, so a failed patch or a start that still lacks controllers never turns into a restart loop.
+      this.controllerRestarted.add(id);
+      if (await this.patchDistroBootstrap(id)) {
+        try {
+          await this.machineStop(id);
+          running = false;
+        } catch {
+          // could not stop it: carry on with the engine as it is (limits stay unenforced) rather than block the workspace
+        }
+      }
     }
     if (!running) await this.machineStart(id);
     await this.ensureDistroDirs(id, paths);
