@@ -17,3 +17,18 @@ export interface PreflightResult {
   /** Guided steps for a prerequisite the user can fix (Windows: WSL). Shown under the message. */
   steps?: string[];
 }
+
+/** Install-readiness preflight on a running workspace's own storage (card 4265bf3b). First failure wins, in this order. */
+export type EnginePreflightCode = "engine_unreachable" | "engine_low_space" | "engine_pull_failed";
+
+/** What the user can do about a failed install preflight. The page renders a button for `free_up_space`. */
+export type EnginePreflightAction = "free_up_space" | "restart_app" | "check_connection";
+
+export interface EnginePreflightResult {
+  ok: boolean;
+  code?: EnginePreflightCode;
+  /** Plain-language message when !ok (no engine wording). */
+  message?: string;
+  /** Plain-language corrective action when !ok. */
+  action?: { kind: EnginePreflightAction; label: string };
+}

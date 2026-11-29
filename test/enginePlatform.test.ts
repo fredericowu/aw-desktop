@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ChildProcess, ExecFileException } from "node:child_process";
-import { darwinPlatform, platformFor, windowsPlatform } from "../src/main/enginePlatform";
+import { DARWIN_DEFAULT_DISK_GIB, darwinPlatform, platformFor, windowsPlatform } from "../src/main/enginePlatform";
+import { VM_DEFAULTS } from "../src/main/aboutFacts";
 import { GVPROXY_WINDOWS_SHA256, PODMAN_VERSION, PODMAN_WINDOWS_ZIP_SHA256 } from "../src/main/enginePin";
 import { machineInitArgs, makeExecRunner, podmanEnv, workspacePaths, containersConf, type RuntimeConfig } from "../src/main/localRuntime";
 import { podmanBinPath, runtimeConfig } from "../src/main/localWorkspaces";
@@ -44,6 +45,13 @@ describe("darwin platform is the pre-seam behaviour", () => {
     expect(a).toContain("--volume");
     expect(a[a.length - 1]).toBe("--now=false");
   });
+  it("a NEW workspace gets an 80 GiB disk; an explicit size still wins (existing VMs are never resized)", () => {
+    expect(DARWIN_DEFAULT_DISK_GIB).toBe(80);
+    const flags = (m = {}) => darwinPlatform.machineInitFlags("/d", m);
+    expect(flags()[flags().indexOf("--disk-size") + 1]).toBe("80");
+    expect(flags({ diskGiB: 120 })[flags({ diskGiB: 120 }).indexOf("--disk-size") + 1]).toBe("120");
+    expect(VM_DEFAULTS.disk_gib).toBe(80);
+  });
   it("no default timeout and no tree kill", () => {
     expect(darwinPlatform.defaultTimeoutMs).toBe(0);
     expect(darwinPlatform.treeKill).toBe(false);
@@ -76,6 +84,9 @@ describe("windows platform", () => {
   });
   it("tmp root is not /tmp", () => {
     expect(w.tmpRoot("C:\\Users\\x\\.awd")).toBe("C:\\Users\\x\\.awd\\t");
+  });
+  it("a disk size is never passed on windows, whatever the macOS default is", () => {
+    expect(windowsPlatform.machineInitFlags("D:\\d", { diskGiB: 80 })).toEqual([]);
   });
   it("machine init passes no sizing or share flags (W0 d)", () => {
     expect(w.machineInitFlags("D", { cpus: 2 })).toEqual([]);

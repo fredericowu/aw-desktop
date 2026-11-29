@@ -7,8 +7,11 @@ export const MIN_TOTAL_MEMORY_BYTES = 8 * GIB;
 /** Windows pilot floor (PO decision 2): total memory as Windows reports it. Admits a nominal 8 GB PC (7.9 GiB on the
  * Surface) without claiming performance; a single-workspace usability check on the Surface gates calling it supported. */
 export const MIN_TOTAL_MEMORY_BYTES_WINDOWS = 7.5 * GIB;
-/** ADR 0001: refuse to create with less than 15 GiB free. */
+/** ADR 0001: refuse to create with less than 15 GiB free. Windows keeps this: WSL does not enforce a disk size. */
 export const MIN_FREE_DISK_BYTES = 15 * GIB;
+/** macOS (card 4265bf3b): a new workspace gets an 80 GiB sparse disk, so Create wants room for the 10 GiB install floor plus a
+ * first large app (about 14 GB unpacked) before the host is allowed to run out underneath the VM. */
+export const MIN_FREE_DISK_BYTES_MAC = 25 * GIB;
 /** macOS sun_path limit, minus the terminating NUL. */
 export const MAX_SOCKET_PATH_BYTES = 103;
 /** Longest per-workspace socket path the app creates: id is "local" + 6 hex. */
@@ -45,8 +48,8 @@ export async function runPreflight(p: PreflightProbe): Promise<PreflightResult> 
   if (!p.engineRuns) return msg("engine_missing");
   if (Buffer.byteLength(`${p.homesRoot}/${SOCKET_SUFFIX}`) > MAX_SOCKET_PATH_BYTES) return msg("path_too_long");
   if (p.totalMemBytes < MIN_TOTAL_MEMORY_BYTES) return msg("low_memory");
-  if (p.freeDiskBytes < MIN_FREE_DISK_BYTES) {
-    return msg("low_disk", Math.max(1, Math.ceil((MIN_FREE_DISK_BYTES - p.freeDiskBytes) / GIB)));
+  if (p.freeDiskBytes < MIN_FREE_DISK_BYTES_MAC) {
+    return msg("low_disk", Math.max(1, Math.ceil((MIN_FREE_DISK_BYTES_MAC - p.freeDiskBytes) / GIB)));
   }
   let hv = false;
   try {

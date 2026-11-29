@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 // @ts-expect-error plain ESM harness module, no type declarations
 import { hostIntegrityError, machineGone, parseHostMachine, workspacePodmanEnv } from "../e2e/phaseE/guard.mjs";
-import { podmanEnv } from "../src/main/localRuntime";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { LocalRuntime, podmanEnv } from "../src/main/localRuntime";
+import { windowsPlatform } from "../src/main/enginePlatform";
 
 describe("phaseE harness environment", () => {
   it("passes podman exactly the five variables the app uses, nothing inherited", () => {
@@ -54,5 +57,56 @@ describe("phaseE machineGone", () => {
     expect(machineGone("local1", "cannot remove machine aw-local1: vfkit helper not found in PATH")).toBe(false);
     expect(machineGone("local1", "Error: no such VM: aw-local1-backup")).toBe(false);
     expect(machineGone("local1", "aw-local1:\nnot found in PATH")).toBe(false);
+  });
+});
+
+describe("host engine configuration never reaches the engine (card 4265bf3b)", () => {
+  const HOST_VARS = { DOCKER_HOST: "unix:///var/run/docker.sock", CONTAINER_HOST: "unix:///run/podman.sock", DOCKER_CONTEXT: "desktop-linux", DOCKER_CONFIG: "/Users/x/.docker", CONTAINERS_CONF: "/etc/x", XDG_RUNTIME_DIR: "/run/user/1" };
+  const run = async (platform: "darwin" | "win32") => {
+    const saved: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(HOST_VARS)) { saved[k] = process.env[k]; process.env[k] = v; }
+    const envs: Array<Record<string, string>> = [];
+    try {
+      const cfg = platform === "win32"
+        ? { podmanPath: "C:\\e\\podman.exe", homesRoot: "C:\\u\\.awd", dataRoot: "C:\\u\\d", path: "C:\\e", arch: "x64", platform: windowsPlatform }
+        : { podmanPath: "/e/podman", homesRoot: "/h/.awd", dataRoot: "/h/d", path: "/e", arch: "arm64" };
+      const rt = new LocalRuntime(cfg, {
+        hostFreeBytes: () => null,
+        run: async (_c, args, o) => (envs.push(o.env), args.includes("ssh") ? { code: 0, stdout: "100 50\n", stderr: "" } : { code: 0, stdout: "[]", stderr: "" }),
+      });
+      await rt.engineAnswers("l1");
+      await rt.engineStorage("l1");
+      await rt.engineFacts("l1");
+      await rt.testPull("l1");
+      await rt.reclaimImages("l1");
+    } finally {
+      for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+    return envs;
+  };
+  it.each(["darwin", "win32"] as const)("%s: every engine call gets the constructed env only (no DOCKER_HOST, CONTAINER_HOST or docker context)", async (platform) => {
+    const envs = await run(platform);
+    expect(envs.length).toBeGreaterThan(5);
+    for (const env of envs) {
+      for (const k of Object.keys(HOST_VARS)) expect(env).not.toHaveProperty(k);
+      expect(Object.values(env)).not.toContain("unix:///var/run/docker.sock");
+      expect(Object.values(env)).not.toContain("desktop-linux");
+    }
+  });
+  it("no source file under src/ reads a docker socket, DOCKER_HOST or a docker context", () => {
+    const hits: string[] = [];
+    const walk = (d: string) => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const p = join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (/\.(ts|tsx)$/.test(e.name)) {
+          // Only the file's CODE counts: its own comments may name these on purpose.
+          const code = readFileSync(p, "utf8").split("\n").filter((l) => !/^\s*(\/\/|\/?\*)/.test(l)).join("\n");
+          if (/docker\.sock|DOCKER_HOST|DOCKER_CONTEXT|npipe:|docker context/i.test(code)) hits.push(p);
+        }
+      }
+    };
+    walk(join(__dirname, "../src"));
+    expect(hits).toEqual([]);
   });
 });

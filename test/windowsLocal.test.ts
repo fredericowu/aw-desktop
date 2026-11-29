@@ -419,3 +419,45 @@ describe(".wslconfig strategy", () => {
     expect(writes).toHaveLength(1);
   });
 });
+
+describe("engine storage on windows (card 4265bf3b)", () => {
+  const mk = (hostFree: number | null, distroAvail = 900 * GIB) =>
+    new LocalRuntime(win, {
+      hostFreeBytes: () => hostFree,
+      run: async (_c, args) => (args.includes("ssh") ? ok(`${1000 * GIB} ${distroAvail}\n`) : args.includes("df") ? ok("[]") : ok()),
+    });
+  it("free space is the smaller of the distro's virtual disk and the HOST drive that holds it", async () => {
+    expect((await mk(30 * GIB).engineStorage("localaaa")).freeBytes).toBe(30 * GIB);
+    expect((await mk(2000 * GIB, 40 * GIB).engineStorage("localaaa")).freeBytes).toBe(40 * GIB);
+  });
+  it("an unreadable host drive falls back to the distro's own reading", async () => {
+    expect((await mk(null).engineStorage("localaaa")).freeBytes).toBe(900 * GIB);
+  });
+  it("reads the host drive that holds the workspace's profile dir, not the distro path", async () => {
+    let asked = "";
+    const rt = new LocalRuntime(win, { hostFreeBytes: (d) => ((asked = d), 5 * GIB), run: async (_c, a) => (a.includes("ssh") ? ok(`${1000 * GIB} ${900 * GIB}\n`) : ok("[]")) });
+    await rt.engineStorage("localaaa");
+    expect(asked).toBe(workspacePaths(win, "localaaa").home);
+    expect(asked).toMatch(/^C:\\Users/);
+  });
+  it("the floor override lives in the workspace data dir on the host, same as macOS", () => {
+    const files: Record<string, string> = { [`${workspacePaths(win, "localaaa").data}/min-free-gib`]: "200" };
+    const fs: FsOps = { mkdirp() {}, writeFile() {}, readFile: (p) => files[p] ?? null, isEmptyDir: () => true, rename() {}, listDir: () => [], exists: () => false, rmrf() {} };
+    const rt = new LocalRuntime(win, { fs, run: async () => ok() });
+    expect(rt.engineFloor("localaaa").source).toBe("override");
+    expect(rt.engineFloor("localbbb").source).toBe("default");
+  });
+  it("reclaim and the test pull go through the windows runner env and the same argv", async () => {
+    const calls: Array<{ args: string[]; env: Record<string, string> }> = [];
+    const rt = new LocalRuntime(win, { run: async (_c, args, o) => (calls.push({ args, env: o.env }), args.includes("ssh") ? ok(`${1000 * GIB} ${900 * GIB}\n`) : ok("[]")), hostFreeBytes: () => null });
+    await rt.reclaimImages("localaaa");
+    await rt.testPull("localaaa");
+    expect(calls.find((c) => c.args.includes("prune"))!.args).toEqual(["--connection", "aw-localaaa", "image", "prune", "--all", "--force"]);
+    for (const c of calls) expect(c.env.CONTAINERS_MACHINE_PROVIDER).toBe("wsl");
+  });
+  it("the Create host check stays at 15 GiB on windows (sizes are not enforced under WSL)", async () => {
+    const base: PreflightProbe = { platform: "win32", arch: "x64", totalMemBytes: 16 * GIB, freeDiskBytes: 20 * GIB, homesRoot: "C:\\u", engineRuns: true, hypervisorSupported: async () => true, wslState: async () => "ready", sshAvailable: () => true };
+    expect((await runPreflight(base)).ok).toBe(true);
+    expect((await runPreflight({ ...base, freeDiskBytes: 15 * GIB - 1 })).code).toBe("low_disk");
+  });
+});

@@ -241,6 +241,8 @@ describe("desktop bridge (/desktop/v1)", () => {
   let dPort: number;
   let dFront: FrontServer;
   let requested = 0;
+  let reclaimed = 0;
+  let preflighted = 0;
   beforeAll(async () => {
     dPort = await freePort();
     dFront = createFrontServer({
@@ -252,6 +254,14 @@ describe("desktop bridge (/desktop/v1)", () => {
         requestUpgrade: () => {
           requested++;
           return { status: 202, body: { ok: true } };
+        },
+        enginePreflight: async () => {
+          preflighted++;
+          return { ok: false, code: "engine_low_space", message: "low" };
+        },
+        reclaimSpace: async () => {
+          reclaimed++;
+          return { status: 200, body: { ok: true, freed_bytes: 5 } };
         },
       },
     });
@@ -286,6 +296,46 @@ describe("desktop bridge (/desktop/v1)", () => {
     const r = await get(dPort, "/desktop/v1/upgrade", { method: "POST", headers: { origin: origin(), "content-type": "application/json" }, body: "{}" });
     expect(r.status).toBe(202);
     expect(requested).toBe(1);
+  });
+  it("GET engine/preflight answers the result as JSON, no-store; other methods 405", async () => {
+    const r = await get(dPort, "/desktop/v1/engine/preflight");
+    expect(r.status).toBe(200);
+    expect(r.headers["cache-control"]).toBe("no-store");
+    expect(JSON.parse(r.body)).toEqual({ ok: false, code: "engine_low_space", message: "low" });
+    expect(preflighted).toBe(1);
+    expect((await get(dPort, "/desktop/v1/engine/preflight", { method: "POST", headers: { origin: origin(), "content-type": "application/json" }, body: "{}" })).status).toBe(405);
+    expect(preflighted).toBe(1);
+  });
+  it("engine/preflight: wrong Host is 421 and an app host is proxied, never answered", async () => {
+    expect((await get(dPort, "/desktop/v1/engine/preflight", { host: "evil.com" })).status).toBe(421);
+    expect((await get(dPort, "/desktop/v1/engine/preflight", { host: `kali.app.localhost:${dPort}` })).status).toBe(201);
+    expect(preflighted).toBe(1);
+  });
+  it("POST engine/reclaim is guarded like upgrade: Origin, JSON type and method, and nothing runs when refused", async () => {
+    const post = (headers: Record<string, string>, method = "POST") => get(dPort, "/desktop/v1/engine/reclaim", { method, headers, body: "{}" });
+    expect((await post({ origin: "http://evil.com", "content-type": "application/json" })).status).toBe(403);
+    expect((await post({ "content-type": "application/json" })).status).toBe(403);
+    expect((await post({ origin: "http://127.0.0.1:1", "content-type": "application/json" })).status).toBe(403);
+    expect((await post({ origin: origin(), "content-type": "text/plain" })).status).toBe(415);
+    expect((await post({ origin: origin() })).status).toBe(415);
+    expect((await post({ origin: origin(), "content-type": "application/json" }, "GET")).status).toBe(405);
+    expect((await post({ origin: origin(), "content-type": "application/json" }, "PUT")).status).toBe(405);
+    expect((await get(dPort, "/desktop/v1/engine/reclaim", { method: "POST", host: "evil.com", headers: { origin: origin(), "content-type": "application/json" }, body: "{}" })).status).toBe(421);
+    expect(reclaimed).toBe(0);
+  });
+  it("POST engine/reclaim with the loopback Origin and JSON runs it and relays the status and body", async () => {
+    const r = await get(dPort, "/desktop/v1/engine/reclaim", { method: "POST", headers: { origin: origin(), "content-type": "application/json" }, body: "{}" });
+    expect(r.status).toBe(200);
+    expect(JSON.parse(r.body)).toEqual({ ok: true, freed_bytes: 5 });
+    expect(reclaimed).toBe(1);
+  });
+  it("a bridge without the engine methods 404s those paths", async () => {
+    const p = await freePort();
+    const bare = createFrontServer({ uiPort: p, apiPort, staticDir: join(dir, "ui"), desktop: { about: async () => ({}), requestUpgrade: () => ({ status: 202, body: {} }) } });
+    await bare.listen();
+    expect((await get(p, "/desktop/v1/engine/preflight")).status).toBe(404);
+    expect((await get(p, "/desktop/v1/engine/reclaim", { method: "POST", headers: { origin: `http://127.0.0.1:${p}`, "content-type": "application/json" }, body: "{}" })).status).toBe(404);
+    await bare.close();
   });
   it("without a bridge the path is plain static (SPA html), not JSON", async () => {
     const r = await get(uiPort, "/desktop/v1/about");

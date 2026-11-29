@@ -3,7 +3,7 @@
  * Plain language only: no engine, VM, container or image wording reaches the user.
  * Shared by the silent preflight (main) and the error classifier (main), rendered by the renderer.
  */
-import type { PreflightCode } from "./preflight";
+import type { EnginePreflightAction, EnginePreflightCode, PreflightCode } from "./preflight";
 
 export type FailureCode = PreflightCode | "download_failed" | "start_failed" | "engine_unresponsive";
 
@@ -62,3 +62,33 @@ export const UPGRADE_COPY = {
   failedRestored: "The upgrade didn't complete. Your workspace was restored and works as before. Retry, or copy details for support.",
   failedAttention: "The upgrade didn't complete and the workspace needs attention. Retry to finish restoring it, or copy details for support.",
 } as const;
+
+/** Install preflight and storage recovery copy (card 4265bf3b): same plain-language rule, no engine, image or container wording. */
+export const ENGINE_PREFLIGHT_COPY = {
+  engine_unreachable: "The workspace is not responding, so apps can't be installed right now.",
+  engine_pull_failed: "Couldn't reach the download service. Check your internet connection, then try again.",
+  actions: {
+    free_up_space: "Free up space",
+    restart_app: "Restart AW Desktop, then try again.",
+    check_connection: "Try again",
+  } satisfies Record<EnginePreflightAction, string>,
+  banner: "This workspace is running low on storage.",
+  bannerAction: "Free up space",
+  bannerWorking: "Freeing up space...",
+  reclaimFailed: "Couldn't free up space. Try again, or copy details for support.",
+} as const;
+
+const gb = (bytes: number): string => `${Math.max(0, Math.floor(bytes / 1024 ** 3))} GB`;
+
+/** `freeBytes` and `floorBytes` are the measured free storage and the required minimum. */
+export function lowSpaceCopy(freeBytes: number, floorBytes: number): string {
+  return `This workspace has ${gb(freeBytes)} of storage left and apps need at least ${gb(floorBytes)} to install safely. Free up space, then try again.`;
+}
+
+export function reclaimedCopy(freedBytes: number): string {
+  return freedBytes >= 1024 ** 3 ? `Freed up ${gb(freedBytes)}.` : "Freed up space.";
+}
+
+export function enginePreflightMessage(code: EnginePreflightCode, freeBytes = 0, floorBytes = 0): string {
+  return code === "engine_low_space" ? lowSpaceCopy(freeBytes, floorBytes) : ENGINE_PREFLIGHT_COPY[code];
+}

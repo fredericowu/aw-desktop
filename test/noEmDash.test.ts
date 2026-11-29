@@ -15,3 +15,12 @@ describe("renderer copy", () => {
     });
   }
 });
+
+describe("shared copy", () => {
+  it("errorCopy.ts has no em dash outside comments", () => {
+    const bad = readFileSync(join(__dirname, "../src/shared/errorCopy.ts"), "utf8")
+      .split("\n")
+      .filter((l) => l.includes("\u2014") && !/^\s*(\/\/|\/?\*)/.test(l));
+    expect(bad).toEqual([]);
+  });
+});

@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { FAILURE_COPY, PHASE_LABEL, SUPERVISOR_COPY, failureCopy, lowDiskCopy } from "../src/shared/errorCopy";
+import { ENGINE_PREFLIGHT_COPY, FAILURE_COPY, PHASE_LABEL, SUPERVISOR_COPY, enginePreflightMessage, failureCopy, lowDiskCopy, lowSpaceCopy, reclaimedCopy } from "../src/shared/errorCopy";
 import { STEP_LABEL } from "../src/shared/bootstrapState";
 import { runPreflight } from "../src/main/preflightCore";
 
@@ -16,6 +16,18 @@ describe("user-facing wording", () => {
     ...Object.values(STEP_LABEL),
     lowDiskCopy(),
     lowDiskCopy(12),
+    ...Object.values(ENGINE_PREFLIGHT_COPY.actions),
+    ENGINE_PREFLIGHT_COPY.engine_unreachable,
+    ENGINE_PREFLIGHT_COPY.engine_pull_failed,
+    ENGINE_PREFLIGHT_COPY.banner,
+    ENGINE_PREFLIGHT_COPY.bannerAction,
+    ENGINE_PREFLIGHT_COPY.bannerWorking,
+    ENGINE_PREFLIGHT_COPY.reclaimFailed,
+    lowSpaceCopy(4 * 1024 ** 3, 10 * 1024 ** 3),
+    lowSpaceCopy(0, 0),
+    reclaimedCopy(0),
+    reclaimedCopy(18 * 1024 ** 3),
+    ...(["engine_unreachable", "engine_low_space", "engine_pull_failed"] as const).map((c) => enginePreflightMessage(c, 1, 10)),
   ];
   it.each(strings.map((s) => [s]))("%s has no engine wording", (s) => {
     expect(s).not.toMatch(BANNED);
@@ -26,7 +38,11 @@ describe("user-facing wording", () => {
       platform: "darwin", arch: "arm64", totalMemBytes: 16 * 1024 ** 3, freeDiskBytes: 1024 ** 3,
       homesRoot: "/Users/a/.awd", engineRuns: true, hypervisorSupported: async () => true,
     });
-    expect(r.message).toBe(failureCopy("low_disk", 14));
+    expect(r.message).toBe(failureCopy("low_disk", 24));
+  });
+
+  it("low space copy gives the measured and the required numbers", () => {
+    expect(lowSpaceCopy(4.1 * 1024 ** 3, 10 * 1024 ** 3)).toBe("This workspace has 4 GB of storage left and apps need at least 10 GB to install safely. Free up space, then try again.");
   });
 
   it("all five ADR codes have copy", () => {

@@ -22,7 +22,8 @@ import { RecoveryBanner } from "./recoveryBanner";
 import { LocalLimitReachedError } from "./localRegistry";
 import { openIfCurrent, SessionScope, type SessionHandle, SetupSlot, scopedExclusive } from "./localBootstrap";
 import { advance, complete, fail, startProgress } from "../shared/bootstrapState";
-import { UPGRADE_COPY } from "../shared/errorCopy";
+import { ENGINE_PREFLIGHT_COPY, UPGRADE_COPY, reclaimedCopy } from "../shared/errorCopy";
+import { createEnginePreflight, type EngineProbe } from "./enginePreflight";
 import { LOCAL_PLACEMENT } from "../shared/workspaces";
 import type { AccountInfo, ApiResult, AuthState, AwUser, BootstrapProgress, WorkspaceInfo, WorkspaceListData } from "../shared/types";
 
@@ -166,7 +167,13 @@ function watchForSessionExpiry(win: BrowserWindow): void {
   });
 }
 
+/** How often the open workspace's free space is looked at for the low-space banner. One `df` over machine ssh. */
+const SPACE_CHECK_MS = 5 * 60_000;
+let spaceTimer: ReturnType<typeof setInterval> | null = null;
+
 function detachRecoveryBanner(): void {
+  if (spaceTimer) clearInterval(spaceTimer);
+  spaceTimer = null;
   recoveryBanner?.setOpen(null);
   bannerDispose?.();
   recoveryBanner = null;
@@ -185,8 +192,14 @@ function attachRecoveryBanner(win: BrowserWindow, localId: string | null): void 
     view,
     statusOf: (id) => local.supervisedStatus(id),
     retry: retryRecovery,
+    lowSpace: async (id) => {
+      const [s, f] = [await local.runtime.engineStorage(id), local.runtime.engineFloor(id)];
+      return s.freeBytes < f.bytes;
+    },
+    reclaim: async (id) => (await reclaimSpace(id)).status === 200,
   });
   recoveryBanner.setOpen(localId);
+  spaceTimer = setInterval(() => void recoveryBanner?.checkSpace(), SPACE_CHECK_MS);
 }
 
 /** Banner Retry: a recovery-mode start inside the setup slot. Keeps the VM and its disk; never opens a second window. */
@@ -372,6 +385,54 @@ function readBuildInfo(): { uiCommit?: string; coreImage?: string; tag?: string 
   }
 }
 
+const enginePreflight = createEnginePreflight();
+
+/** Probe over ONE workspace's own engine, for the install preflight, the About block and the low-space banner. */
+function engineProbe(id: string): EngineProbe {
+  return {
+    reachable: () => local.runtime.engineAnswers(id),
+    storage: () => local.runtime.engineStorage(id),
+    floor: () => local.runtime.engineFloor(id),
+    testPull: () => local.runtime.testPull(id),
+  };
+}
+
+/** Free up space in one workspace, inside the setup slot so it never races a start, upgrade or removal. */
+async function reclaimSpace(id: string): Promise<{ status: number; body: Record<string, unknown> }> {
+  const ws = local.registry.get(id);
+  if (!ws || ws.sub !== currentSub() || !currentToken) return { status: 403, body: { error: "unknown_workspace" } };
+  if (!setupSlot.claim()) return { status: 409, body: { error: "busy" } };
+  try {
+    const r = await local.runtime.reclaimImages(id);
+    return { status: 200, body: { ok: true, freed_bytes: r.freedBytes, message: reclaimedCopy(r.freedBytes) } };
+  } catch (err) {
+    void logFailure("reclaim_space", err);
+    return { status: 500, body: { ok: false, error: "reclaim_failed", message: ENGINE_PREFLIGHT_COPY.reclaimFailed } };
+  } finally {
+    setupSlot.release();
+    void recoveryBanner?.checkSpace();
+  }
+}
+
+/** About > engine block. The one place the engine is named; "bundled" is both the kind and the selection source (ADR 0001). */
+async function engineBlock(id: string) {
+  const floor = local.runtime.engineFloor(id);
+  const [facts, storage] = await Promise.all([local.runtime.engineFacts(id), local.runtime.engineStorage(id).then((s) => ({ state: "ok" as const, ...s }), () => ({ state: "unknown" as const }))]);
+  return {
+    kind: "bundled",
+    selection_source: "bundled",
+    version: facts.version,
+    api_version: facts.apiVersion,
+    rootless: facts.rootless,
+    storage:
+      storage.state === "ok"
+        ? { state: "ok", total_bytes: storage.totalBytes, free_bytes: storage.freeBytes, reclaimable_bytes: storage.reclaimableBytes }
+        : { state: "unknown" },
+    floor_bytes: floor.bytes,
+    floor_source: floor.source,
+  };
+}
+
 /** Loopback /desktop/v1/* bridge for one local workspace (Settings > About). Reads only; the upgrade hook merely
  * asks the Picker to open its existing confirm modal, so a forged request can never start an upgrade. */
 function desktopBridge(id: string) {
@@ -393,8 +454,15 @@ function desktopBridge(id: string) {
           : null,
         vm,
         host: await hostFacts(join(app.getPath("home"), "aw-workspaces")),
+        engine: await engineBlock(id),
       };
     },
+    async enginePreflight() {
+      const ws = local.registry.get(id);
+      if (!ws || ws.sub !== currentSub()) return { ok: false, code: "engine_unreachable", message: ENGINE_PREFLIGHT_COPY.engine_unreachable, action: { kind: "restart_app", label: ENGINE_PREFLIGHT_COPY.actions.restart_app } };
+      return enginePreflight.run(id, engineProbe(id));
+    },
+    reclaimSpace: () => reclaimSpace(id),
     requestUpgrade(): { status: number; body: Record<string, unknown> } {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub() || !currentToken) return { status: 403, body: { error: "unknown_workspace" } };
@@ -446,6 +514,9 @@ function registerIpcHandlers(): void {
     const id = pendingUpgrade;
     pendingUpgrade = null;
     return id;
+  });
+  ipcMain.on("aw:banner-free-space", (e) => {
+    if (bannerContentsId !== null && bannerContentsId === e.sender.id) void recoveryBanner?.freeSpace();
   });
   ipcMain.on("aw:banner-retry", (e) => {
     // Only the banner view itself may trigger it, never the hosted workspace page.

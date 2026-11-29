@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BANNER_COPY, RecoveryBanner, bannerFor, bannerHtml, type BannerState } from "../src/main/recoveryBanner";
+import { ENGINE_PREFLIGHT_COPY } from "../src/shared/errorCopy";
 import type { SupervisedStatus } from "../src/main/supervisorCore";
 
 function mk(initial: Record<string, SupervisedStatus | null> = {}, retryImpl?: (id: string) => Promise<boolean>) {
@@ -108,5 +109,100 @@ describe("banner copy", () => {
   });
   it("escapes text", () => {
     expect(bannerHtml({ kind: "recovering", text: "<b>x</b>" })).not.toContain("<b>x");
+  });
+});
+
+describe("low-space banner (card 4265bf3b)", () => {
+  function mkSpace(opts: { low?: boolean | Error; reclaim?: () => Promise<boolean>; status?: SupervisedStatus | null } = {}) {
+    const state = { low: opts.low ?? true, status: opts.status ?? ("running" as SupervisedStatus | null) };
+    const renders: BannerState[] = [];
+    const reclaims: string[] = [];
+    const b = new RecoveryBanner({
+      view: { render: (s) => void renders.push(s) },
+      statusOf: () => state.status,
+      retry: async () => true,
+      lowSpace: async () => {
+        if (state.low instanceof Error) throw state.low;
+        return state.low;
+      },
+      reclaim: async (id) => {
+        reclaims.push(id);
+        const r = await (opts.reclaim ?? (async () => true))();
+        if (r) state.low = false;
+        return r;
+      },
+    });
+    return { b, state, renders, reclaims };
+  }
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  it("shows when the open workspace is low, with an action; hidden when it is not", async () => {
+    const { b } = mkSpace();
+    b.setOpen("w");
+    await tick();
+    expect(b.state()).toEqual({ kind: "low_space", text: "This workspace is running low on storage.", working: false });
+    const ok = mkSpace({ low: false });
+    ok.b.setOpen("w");
+    await tick();
+    expect(ok.b.state().kind).toBe("hidden");
+  });
+  it("a failed look is not 'low': unknown never raises the banner", async () => {
+    const { b } = mkSpace({ low: new Error("ssh down") });
+    b.setOpen("w");
+    await tick();
+    expect(b.state().kind).toBe("hidden");
+  });
+  it("supervisor recovery wins over low space, and is not looked at while recovering", async () => {
+    const { b, state } = mkSpace({ status: "starting" });
+    b.setOpen("w");
+    await tick();
+    expect(b.state().kind).toBe("recovering");
+    state.status = "running";
+    b.onStatus("w", "running");
+    await b.checkSpace();
+    expect(b.state().kind).toBe("low_space");
+    b.onStatus("w", "needs_attention");
+    expect(b.state().kind).toBe("attention");
+  });
+  it("Free up space shows progress, calls reclaim for the open workspace only, then dismisses once space is back", async () => {
+    let release!: () => void;
+    const { b, renders, reclaims } = mkSpace({ reclaim: () => new Promise<boolean>((r) => (release = () => r(true))) });
+    b.setOpen("w");
+    await tick();
+    const p = b.freeSpace();
+    await tick();
+    expect(b.state()).toEqual({ kind: "low_space", text: "Freeing up space...", working: true });
+    await b.freeSpace(); // a second click while working does nothing
+    release();
+    await p;
+    expect(reclaims).toEqual(["w"]);
+    expect(b.state().kind).toBe("hidden");
+    expect(renders.map((r) => r.kind)).toEqual(["low_space", "low_space", "hidden"]);
+  });
+  it("a failed reclaim keeps the action available", async () => {
+    const { b, state } = mkSpace({ reclaim: async () => false });
+    b.setOpen("w");
+    await tick();
+    await b.freeSpace();
+    expect(state.low).toBe(true);
+    expect(b.state()).toEqual({ kind: "low_space", text: ENGINE_PREFLIGHT_COPY.reclaimFailed, working: false });
+    expect(b.state()).toMatchObject({ working: false }); // the button stays so the user can try again
+  });
+  it("no action when nothing is low or no window is open", async () => {
+    const { b, reclaims } = mkSpace({ low: false });
+    b.setOpen("w");
+    await tick();
+    await b.freeSpace();
+    b.setOpen(null);
+    await b.freeSpace();
+    expect(reclaims).toEqual([]);
+  });
+  it("the page has the Free up space button only when idle, and a progress spinner while working", () => {
+    const idle = bannerHtml({ kind: "low_space", text: "t", working: false });
+    expect(idle).toContain("window.awBanner.freeSpace()");
+    expect(idle).toContain("Free up space");
+    const busy = bannerHtml({ kind: "low_space", text: "t", working: true });
+    expect(busy).not.toContain("freeSpace()");
+    expect(busy).toContain("progressbar");
   });
 });
