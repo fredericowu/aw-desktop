@@ -50,6 +50,8 @@ export class RecoveryBanner {
   private retrying = false;
   private current: BannerState = BANNER_HIDDEN;
   private spaceLow = false;
+  /** The last Free up space click did not run (busy or failed); the banner says so until space is back. */
+  private reclaimFailed = false;
   private freeing = false;
 
   constructor(private readonly deps: BannerDeps) {}
@@ -69,7 +71,8 @@ export class RecoveryBanner {
     const sup = bannerFor(status, retrying);
     if (sup.kind !== "hidden") return sup;
     if (this.freeing) return { kind: "low_space", text: ENGINE_PREFLIGHT_COPY.bannerWorking, working: true };
-    return this.spaceLow ? { kind: "low_space", text: ENGINE_PREFLIGHT_COPY.banner, working: false } : BANNER_HIDDEN;
+    if (!this.spaceLow) return BANNER_HIDDEN;
+    return { kind: "low_space", text: this.reclaimFailed ? ENGINE_PREFLIGHT_COPY.reclaimFailed : ENGINE_PREFLIGHT_COPY.banner, working: false };
   }
 
   /** A local workspace window opened (id) or closed (null). Syncs with the status it opens into. */
@@ -77,6 +80,7 @@ export class RecoveryBanner {
     this.openId = id;
     this.retrying = false;
     this.spaceLow = false;
+    this.reclaimFailed = false;
     this.freeing = false;
     this.set(id ? this.compute(id) : BANNER_HIDDEN);
     if (id) void this.checkSpace();
@@ -96,6 +100,7 @@ export class RecoveryBanner {
     }
     if (this.openId !== id) return;
     this.spaceLow = low;
+    if (!low) this.reclaimFailed = false;
     this.set(this.compute(id));
   }
 
@@ -105,10 +110,11 @@ export class RecoveryBanner {
     if (!id || !this.spaceLow || this.freeing || !this.deps.reclaim) return;
     this.freeing = true;
     this.set(this.compute(id));
+    let started = true;
     try {
-      await this.deps.reclaim(id);
+      started = (await this.deps.reclaim(id)) !== false;
     } catch {
-      // The re-check below decides what the banner shows.
+      started = false;
     }
     // Look again BEFORE leaving the working state, so the banner goes straight to hidden (or back to the button) without a flash.
     let low = true; // a failed look keeps the action available
@@ -120,6 +126,7 @@ export class RecoveryBanner {
     this.freeing = false;
     if (this.openId !== id) return;
     this.spaceLow = low;
+    this.reclaimFailed = low && !started;
     this.set(this.compute(id));
   }
 

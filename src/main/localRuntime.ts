@@ -618,17 +618,16 @@ export class LocalRuntime {
   }
 
   /** Free and total bytes of the store that holds this workspace's images, plus what the engine calls reclaimable.
-   * macOS: the VM's own disk (`df` on the engine's graph root). Windows: the distro's disk is a sparse virtual disk, so
-   * free space is the smaller of that and the host drive that holds it. */
+   * The VM's disk is a sparse file on the host volume (macOS and Windows alike), so
+   * free space is the smaller of the engine's `df` on its graph root and the host volume that holds it. */
   async engineStorage(id: string): Promise<StorageReading> {
     const script = 'df -B1 --output=size,avail "$(podman info --format "{{.Store.GraphRoot}}")" | tail -1';
     const df = parseDfBytes((await this.machineSsh(id, script, 30_000)).stdout);
     if (!df) throw new Error(`could not read storage of machine ${machineName(id)}`);
     let freeBytes = df.avail;
-    if (this.plat.id === "win32") {
-      const host = this.hostFree(workspacePaths(this.cfg, id).home);
-      if (host !== null) freeBytes = Math.min(freeBytes, host);
-    }
+    // The VM disk is a sparse file on the host volume on both platforms, so the host volume caps what is really free.
+    const host = this.hostFree(workspacePaths(this.cfg, id).home);
+    if (host !== null) freeBytes = Math.min(freeBytes, host);
     let reclaimableBytes: number | null = null;
     try {
       reclaimableBytes = parseReclaimableImages((await this.pm(id, ["system", "df", "--format", "json"], 30_000)).stdout);

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BANNER_COPY, RecoveryBanner, bannerFor, bannerHtml, type BannerState } from "../src/main/recoveryBanner";
+import { ENGINE_PREFLIGHT_COPY } from "../src/shared/errorCopy";
 import type { SupervisedStatus } from "../src/main/supervisorCore";
 
 function mk(initial: Record<string, SupervisedStatus | null> = {}, retryImpl?: (id: string) => Promise<boolean>) {
@@ -184,7 +185,8 @@ describe("low-space banner (card 4265bf3b)", () => {
     await tick();
     await b.freeSpace();
     expect(state.low).toBe(true);
-    expect(b.state()).toEqual({ kind: "low_space", text: "This workspace is running low on storage.", working: false });
+    expect(b.state()).toEqual({ kind: "low_space", text: ENGINE_PREFLIGHT_COPY.reclaimFailed, working: false });
+    expect(b.state()).toMatchObject({ working: false }); // the button stays so the user can try again
   });
   it("no action when nothing is low or no window is open", async () => {
     const { b, reclaims } = mkSpace({ low: false });

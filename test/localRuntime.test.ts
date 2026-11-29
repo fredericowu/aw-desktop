@@ -374,6 +374,13 @@ describe("engine storage", () => {
     expect(ssh.args[3]).toContain("GraphRoot");
     expect(calls.find((c) => c.args.includes("df"))!.args.slice(0, 2)).toEqual(["--connection", "aw-localaaa"]);
   });
+  it("the host volume caps free space on macOS too (sparse VM disk: 30 GiB inside, 2 GiB on the host)", async () => {
+    const GIB = 1024 ** 3;
+    const mk = (host: number | null) => storageHarness((a) => (a.includes("ssh") ? ok(`${80 * GIB} ${30 * GIB}\n`) : undefined), {}, host).rt;
+    expect((await mk(2 * GIB).engineStorage("localaaa")).freeBytes).toBe(2 * GIB);
+    expect((await mk(500 * GIB).engineStorage("localaaa")).freeBytes).toBe(30 * GIB);
+    expect((await mk(null).engineStorage("localaaa")).freeBytes).toBe(30 * GIB);
+  });
   it("an unreadable df throws (the preflight turns that into 'not responding')", async () => {
     const { rt } = storageHarness((a) => (a.includes("ssh") ? ok("garbage") : undefined));
     await expect(rt.engineStorage("localaaa")).rejects.toThrow(/could not read storage/);
