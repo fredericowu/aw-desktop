@@ -88,9 +88,9 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "macOS" ]; then
-            npx electron-builder --mac dir --arm64 --publish never
+            npx electron-builder --mac zip --arm64 --publish never
           else
-            npx electron-builder --win dir --x64 --publish never
+            npx electron-builder --win nsis --x64 --publish never
           fi
 
       - name: Ad-hoc sign the app (macOS, local only; no identity imported)
