@@ -135,7 +135,9 @@ describe("proxy", () => {
     const dead = createFrontServer({ uiPort: await freePort(), apiPort: p, staticDir: dir });
     await dead.listen();
     const port = (dead.server.address() as { port: number }).port;
-    expect((await get(port, "/api/x")).status).toBe(502);
+    const r = await get(port, "/api/x");
+    expect(r.status).toBe(502);
+    expect(JSON.parse(r.body)).toMatchObject({ error: "workspace_unreachable" });
     await dead.close();
   });
 });
