@@ -86,6 +86,11 @@ function sendText(res: ServerResponse, status: number, text: string): void {
   res.end(text);
 }
 
+function sendJsonError(res: ServerResponse, status: number, error: string, detail: string): void {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.end(JSON.stringify({ error, detail }));
+}
+
 function isFile(p: string): boolean {
   try {
     return statSync(p).isFile();
@@ -155,7 +160,7 @@ export function createFrontServer(opts: FrontServerOptions): FrontServer {
       },
     );
     up.on("error", () => {
-      if (!res.headersSent) sendText(res, 502, "workspace unavailable");
+      if (!res.headersSent) sendJsonError(res, 502, "workspace_unreachable", "workspace unavailable");
       else res.destroy();
     });
     req.pipe(up);
