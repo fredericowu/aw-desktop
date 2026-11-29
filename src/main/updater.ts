@@ -48,6 +48,8 @@ export async function checkForUpdates(): Promise<void> {
     if (!wired) {
       wired = true;
       autoUpdater.logger = updaterLogger as never;
+      // CI smoke only (e2e/updater-smoke.mjs): check the live feed without ever downloading.
+      if (process.env.AW_UPDATER_NO_DOWNLOAD === "1") autoUpdater.autoDownload = false;
       autoUpdater.on("update-downloaded", (info) => {
         updateDownloaded = info.version;
         record("downloaded", `update ${info.version} downloaded; installs on restart`);
