@@ -44,6 +44,10 @@ export interface EnginePlatform {
   readonly treeKill: boolean;
 }
 
+/** Disk for a NEW macOS workspace (card 4265bf3b; was 40). The disk is sparse, so the cost is only what gets used. Existing
+ * workspaces are never resized. Not enforced under WSL, so Windows does not use it. */
+export const DARWIN_DEFAULT_DISK_GIB = 80;
+
 export const darwinPlatform: EnginePlatform = {
   id: "darwin",
   exeName: (n) => n,
@@ -60,7 +64,7 @@ export const darwinPlatform: EnginePlatform = {
   machineInitFlags: (dataDir, m) => [
     "--cpus", String(m.cpus ?? 2),
     "--memory", String(m.memoryMiB ?? 4096),
-    "--disk-size", String(m.diskGiB ?? 40),
+    "--disk-size", String(m.diskGiB ?? DARWIN_DEFAULT_DISK_GIB),
     // HOME is the per-workspace one, so podman's default $HOME:$HOME share would
     // not cover the data dir. Share it explicitly (virtiofs, same path in the VM).
     "--volume", `${dataDir}:${dataDir}`,

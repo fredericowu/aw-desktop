@@ -7,7 +7,7 @@ describe("aboutFacts", () => {
     expect(r).toMatchObject({ state: "ok", cpus: 6, memory_mib: 8192, disk_gib: 100, source: "machine" });
   });
   it("falls back to init defaults, labelled, when Resources is absent", () => {
-    expect(parseMachineInspect("[{}]")).toMatchObject({ cpus: 2, memory_mib: 4096, disk_gib: 40, source: "default" });
+    expect(parseMachineInspect("[{}]")).toMatchObject({ cpus: 2, memory_mib: 4096, disk_gib: 80, source: "default" });
   });
   it("unparseable inspect is unknown, not defaults", () => {
     expect(parseMachineInspect("nope").state).toBe("unknown");

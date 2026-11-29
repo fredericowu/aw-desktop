@@ -323,3 +323,151 @@ describe("destroy (full cleanup)", () => {
     expect(h.calls).toEqual([]);
   });
 });
+
+// ---- storage, preflight probes and reclaim (card 4265bf3b) ----
+import { TEST_PULL_IMAGE, parseDfBytes, parseReclaimableImages } from "../src/main/localRuntime";
+
+/** `podman system df --format json` captured read-only from the live bundled engine 6.0.2 (workspace with a stopped app). */
+const MEASURED_SYSTEM_DF = `[
+    {"Type":"Images","Total":8,"Active":5,"RawSize":31810550495,"RawReclaimable":24297234322,"TotalCount":8,"Size":"31.81GB","Reclaimable":"24.3GB (76%)"},
+    {"Type":"Containers","Total":5,"Active":4,"RawSize":1609151622,"RawReclaimable":1014735,"TotalCount":5,"Size":"1.609GB","Reclaimable":"1.015MB (0%)"},
+    {"Type":"Local Volumes","Total":0,"Active":0,"RawSize":0,"RawReclaimable":0,"TotalCount":0,"Size":"0B","Reclaimable":"0B (0%)"}
+]`;
+
+function storageHarness(over: (args: string[]) => RunResult | undefined = () => undefined, files: Record<string, string> = {}, hostFree?: number | null) {
+  const calls: Call[] = [];
+  const fs: FsOps = {
+    mkdirp() {}, writeFile() {}, readFile: (p) => (p in files ? files[p]! : null), isEmptyDir: () => true,
+    rename() {}, listDir: () => [], exists: () => false, rmrf() {},
+  };
+  const rt = new LocalRuntime(cfg, {
+    fs,
+    hostFreeBytes: hostFree === undefined ? undefined : () => hostFree,
+    run: async (cmd, args, opts) => {
+      calls.push({ cmd, args, env: opts.env });
+      const j = args.join(" ");
+      const custom = over(args);
+      if (custom) return custom;
+      if (j.includes("machine ssh")) return ok("42254139392 4394360832\n");
+      if (j.includes("system df")) return ok(MEASURED_SYSTEM_DF);
+      return ok();
+    },
+  });
+  return { rt, calls, files };
+}
+
+describe("engine storage", () => {
+  it("parses df and the engine's reclaimable image bytes", () => {
+    expect(parseDfBytes("42254139392 4394360832\n")).toEqual({ size: 42254139392, avail: 4394360832 });
+    expect(parseDfBytes("Size Avail\n1 2\n")).toEqual({ size: 1, avail: 2 });
+    expect(parseDfBytes("df: no such file")).toBeNull();
+    expect(parseDfBytes("")).toBeNull();
+    expect(parseReclaimableImages(MEASURED_SYSTEM_DF)).toBe(24297234322);
+    expect(parseReclaimableImages("not json")).toBeNull();
+    expect(parseReclaimableImages('[{"Type":"Containers","RawReclaimable":5}]')).toBeNull();
+  });
+  it("reads free and total from the VM's own graph root over machine ssh, reclaimable from system df", async () => {
+    const { rt, calls } = storageHarness();
+    expect(await rt.engineStorage("localaaa")).toEqual({ totalBytes: 42254139392, freeBytes: 4394360832, reclaimableBytes: 24297234322 });
+    const ssh = calls.find((c) => c.args.includes("ssh"))!;
+    expect(ssh.args.slice(0, 3)).toEqual(["machine", "ssh", "aw-localaaa"]);
+    expect(ssh.args[3]).toContain("GraphRoot");
+    expect(calls.find((c) => c.args.includes("df"))!.args.slice(0, 2)).toEqual(["--connection", "aw-localaaa"]);
+  });
+  it("an unreadable df throws (the preflight turns that into 'not responding')", async () => {
+    const { rt } = storageHarness((a) => (a.includes("ssh") ? ok("garbage") : undefined));
+    await expect(rt.engineStorage("localaaa")).rejects.toThrow(/could not read storage/);
+  });
+  it("a failing system df leaves reclaimable null instead of failing the reading", async () => {
+    const { rt } = storageHarness((a) => (a.join(" ").includes("system df") ? { code: 125, stdout: "", stderr: "boom" } : undefined));
+    expect((await rt.engineStorage("localaaa")).reclaimableBytes).toBeNull();
+  });
+  it("engine and API version and rootless come from `info --format json`", async () => {
+    const { rt } = storageHarness((a) => (a.includes("info") ? ok('{"version":{"Version":"6.0.2","APIVersion":"6.0.2"},"host":{"security":{"rootless":true}}}') : undefined));
+    expect(await rt.engineFacts("localaaa")).toEqual({ version: "6.0.2", apiVersion: "6.0.2", rootless: true });
+    const bad = storageHarness((a) => (a.includes("info") ? ok("nope") : undefined));
+    expect(await bad.rt.engineFacts("localaaa")).toEqual({ version: null, apiVersion: null, rootless: null });
+  });
+});
+
+describe("engine floor override file", () => {
+  const dir = (id: string) => workspacePaths(cfg, id).data;
+  it("is read from the workspace's OWN data dir, on every call", () => {
+    const files: Record<string, string> = {};
+    const { rt } = storageHarness(() => undefined, files);
+    expect(rt.engineFloor("localaaa")).toEqual({ bytes: 10 * 1024 ** 3, source: "default" });
+    files[`${dir("localaaa")}/min-free-gib`] = "300";
+    expect(rt.engineFloor("localaaa")).toEqual({ bytes: 300 * 1024 ** 3, source: "override" });
+    delete files[`${dir("localaaa")}/min-free-gib`];
+    expect(rt.engineFloor("localaaa").source).toBe("default");
+  });
+  it("another workspace is unaffected", () => {
+    const { rt } = storageHarness(() => undefined, { [`${dir("localaaa")}/min-free-gib`]: "300" });
+    expect(rt.engineFloor("localbbb").source).toBe("default");
+  });
+  it("lower, garbage and unreadable values are ignored", () => {
+    for (const v of ["5", "abc", ""]) expect(storageHarness(() => undefined, { [`${dir("localaaa")}/min-free-gib`]: v }).rt.engineFloor("localaaa").source).toBe("default");
+    const noRead: FsOps = { mkdirp() {}, writeFile() {}, readFile: () => { throw new Error("EACCES"); }, isEmptyDir: () => true, rename() {}, listDir: () => [], exists: () => false, rmrf() {} };
+    const throwing = new LocalRuntime(cfg, { fs: noRead, run: async () => ok() });
+    expect(throwing.engineFloor("localaaa").source).toBe("default");
+  });
+});
+
+describe("test pull", () => {
+  it("pulls the digest-pinned probe with policy=always on this workspace's connection only", async () => {
+    const { rt, calls } = storageHarness();
+    expect(await rt.testPull("localaaa")).toBe(true);
+    expect(calls[0]!.args).toEqual(["--connection", "aw-localaaa", "pull", "--policy=always", "--quiet", TEST_PULL_IMAGE]);
+    expect(TEST_PULL_IMAGE).toMatch(/@sha256:[0-9a-f]{64}$/);
+  });
+  it("a non-zero exit is false, not a throw", async () => {
+    expect(await storageHarness((a) => (a.includes("pull") ? { code: 125, stdout: "", stderr: "x" } : undefined)).rt.testPull("localaaa")).toBe(false);
+  });
+});
+
+describe("reclaimImages boundaries", () => {
+  const prune = (calls: Call[]) => calls.filter((c) => c.args.includes("prune"));
+  it("runs exactly `image prune --all --force` on ONE workspace's connection", async () => {
+    const { rt, calls } = storageHarness();
+    await rt.reclaimImages("localaaa");
+    const p = prune(calls);
+    expect(p).toHaveLength(1);
+    expect(p[0]!.args).toEqual(["--connection", "aw-localaaa", "image", "prune", "--all", "--force"]);
+  });
+  it("never passes a volume, system-wide, external or machine argument, in any call it makes", async () => {
+    const { rt, calls } = storageHarness();
+    await rt.reclaimImages("localaaa");
+    for (const c of calls) {
+      const j = c.args.join(" ");
+      expect(c.args).not.toContain("volume");
+      expect(c.args).not.toContain("--volumes");
+      expect(c.args).not.toContain("--external");
+      expect(c.args).not.toContain("rm");
+      expect(c.args).not.toContain("stop");
+      expect(j).not.toMatch(/system prune|system reset|machine (rm|stop|reset|set)|container prune|volume prune/);
+      if (c.args[0] === "--connection") expect(c.args[1]).toBe("aw-localaaa");
+      expect(c.env.HOME).toBe(workspacePaths(cfg, "localaaa").home);
+    }
+  });
+  it("the prune keeps in-use images by construction: no image name or id is ever named, so no app image can be targeted", async () => {
+    const { rt, calls } = storageHarness();
+    await rt.reclaimImages("localaaa");
+    expect(prune(calls)[0]!.args.filter((a) => /^[0-9a-f]{12,}$/.test(a) || a.includes("/"))).toEqual([]);
+  });
+  it("reports freed bytes from free space before and after, and counts removed images from the prune output", async () => {
+    let avail = 4_000_000_000;
+    const { rt } = storageHarness((a) => {
+      if (a.includes("ssh")) return ok(`42254139392 ${avail}\n`);
+      if (a.includes("prune")) {
+        avail = 20_000_000_000;
+        return ok("0727f2aadb71aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n7a21b760e9c8bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n");
+      }
+      return undefined;
+    });
+    expect(await rt.reclaimImages("localaaa")).toEqual({ removedImages: 2, freedBytes: 16_000_000_000 });
+  });
+  it("a failing prune throws and does not pretend it freed anything", async () => {
+    const { rt } = storageHarness((a) => (a.includes("prune") ? { code: 125, stdout: "", stderr: "in use" } : undefined));
+    await expect(rt.reclaimImages("localaaa")).rejects.toBeInstanceOf(PodmanCommandError);
+  });
+});

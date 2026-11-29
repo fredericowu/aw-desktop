@@ -3,6 +3,7 @@
 import { execFile } from "node:child_process";
 import { cpus, freemem, totalmem } from "node:os";
 import { statfsSync } from "node:fs";
+import { DARWIN_DEFAULT_DISK_GIB } from "./enginePlatform";
 
 export interface Fact<T> {
   state: "ok" | "unavailable" | "unknown";
@@ -30,7 +31,7 @@ export interface HostFacts {
   gpu: string | Fact<never>;
 }
 
-export const VM_DEFAULTS = { cpus: 2, memory_mib: 4096, disk_gib: 40 } as const;
+export const VM_DEFAULTS = { cpus: 2, memory_mib: 4096, disk_gib: DARWIN_DEFAULT_DISK_GIB } as const;
 
 /** Parse `podman machine inspect` JSON (array of machines). */
 export function parseMachineInspect(stdout: string): VmFacts {

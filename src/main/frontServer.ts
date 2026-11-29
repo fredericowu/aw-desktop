@@ -20,6 +20,10 @@ import { extname, join, resolve, sep } from "node:path";
 export interface DesktopBridge {
   about(): Promise<unknown>;
   requestUpgrade(): { status: number; body: Record<string, unknown> };
+  /** Install readiness on this workspace's own storage (card 4265bf3b). Absent = the route is a 404. */
+  enginePreflight?(): Promise<unknown>;
+  /** User-initiated Free up space. Same guards as the upgrade hook (origin + JSON); the bridge does the work. */
+  reclaimSpace?(): Promise<{ status: number; body: Record<string, unknown> }>;
 }
 
 export interface FrontServerOptions {
@@ -170,6 +174,19 @@ export function createFrontServer(opts: FrontServerOptions): FrontServer {
         if (!(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) return sendJson(res, 415, { error: "json_required" });
         req.resume();
         const r = bridge.requestUpgrade();
+        return sendJson(res, r.status, r.body);
+      }
+      if (pathname === "/desktop/v1/engine/preflight" && bridge.enginePreflight) {
+        if (req.method !== "GET") return sendJson(res, 405, { error: "method_not_allowed" });
+        return sendJson(res, 200, await bridge.enginePreflight());
+      }
+      if (pathname === "/desktop/v1/engine/reclaim" && bridge.reclaimSpace) {
+        if (req.method !== "POST") return sendJson(res, 405, { error: "method_not_allowed" });
+        const origin = req.headers.origin;
+        if (typeof origin !== "string" || !origins.has(origin.toLowerCase())) return sendJson(res, 403, { error: "forbidden_origin" });
+        if (!(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) return sendJson(res, 415, { error: "json_required" });
+        req.resume();
+        const r = await bridge.reclaimSpace();
         return sendJson(res, r.status, r.body);
       }
       sendJson(res, 404, { error: "not_found" });

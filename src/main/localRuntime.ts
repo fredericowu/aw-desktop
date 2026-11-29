@@ -14,9 +14,10 @@ import { execFile } from "node:child_process";
 import { darwinPlatform, type EnginePlatform } from "./enginePlatform";
 import { get as httpGet } from "node:http";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, relative, isAbsolute } from "node:path";
 import type { LocalWorkspace } from "./localRegistry";
+import { FLOOR_OVERRIDE_FILE, resolveFloor, type Floor, type StorageReading } from "./enginePreflight";
 
 /** Pinned public tag (v0.165.0: ui_changed push + app_revs, required for live menu updates). Not `latest`: the bundled UI must match the core. */
 export const WORKSPACE_IMAGE = "ghcr.io/fredericowu/aw-workspace:v0.168.0";
@@ -27,6 +28,10 @@ export const POSTGRES_IMAGE =
   "docker.io/pgvector/pgvector@sha256:1d533553fefe4f12e5d80c7b80622ba0c382abb5758856f52983d8789179f0fb";
 export const REDIS_IMAGE =
   "docker.io/library/redis@sha256:a8f08480e1f88f2647fed492d1178c06abb0d0c1fbf02c682a61e2f483fb3954";
+/** The install preflight's registry probe: docker.io/library/hello-world, pinned by its multi-arch index digest
+ * (11 KB index, one layer of a few KB). A digest, never a tag, so the probe can't drift into pulling something big. */
+export const TEST_PULL_IMAGE =
+  "docker.io/library/hello-world@sha256:1e4c05b897a751332ce85c7e9449da2d93514ea2dea6dbb0e2753c9e949b2bfa";
 
 /** Top-level entries of the core image that an upgrade never overwrites: runtime state (installed apps, secrets,
  * venv under .aw-workspace), the user's own checkouts, and CLI credentials. Mirrors aw-remote-host's
@@ -239,6 +244,9 @@ export interface RuntimeDeps {
   sleep?: (ms: number) => Promise<void>;
   newSecret?: () => string;
   now?: () => number;
+  /** Free bytes of the host filesystem holding `dir`, or null when unknown. Windows only: all WSL distros live in one
+   * VHDX on the host, so the distro's own df shows the virtual disk's ceiling, not what is really left. */
+  hostFreeBytes?: (dir: string) => number | null;
 }
 
 export const machineName = (id: string) => `aw-${id}`;
@@ -451,6 +459,7 @@ export class LocalRuntime {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly secret: () => string;
   private readonly clock: () => number;
+  private readonly hostFree: (dir: string) => number | null;
 
   constructor(
     private readonly cfg: RuntimeConfig,
@@ -462,6 +471,16 @@ export class LocalRuntime {
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.secret = deps.newSecret ?? (() => randomBytes(18).toString("hex"));
     this.clock = deps.now ?? Date.now;
+    this.hostFree =
+      deps.hostFreeBytes ??
+      ((dir) => {
+        try {
+          const f = statfsSync(dir);
+          return f.bavail * f.bsize;
+        } catch {
+          return null;
+        }
+      });
   }
 
   private get plat(): EnginePlatform {
@@ -579,6 +598,81 @@ export class LocalRuntime {
     const sock = r.stdout.trim();
     if (!sock) throw new Error(`podman socket not found inside machine ${machineName(id)}`);
     return sock;
+  }
+
+  // ---- storage (card 4265bf3b) ----
+  /** True when the engine inside this workspace's VM answers. */
+  engineAnswers(id: string): Promise<boolean> {
+    return this.engineReachable(id);
+  }
+
+  /** The workspace's floor: the default, raised by the override file in ITS OWN data dir (read on every call, never cached). */
+  engineFloor(id: string): Floor {
+    let raw: string | null = null;
+    try {
+      raw = this.fs.readFile(join(workspacePaths(this.cfg, id).data, FLOOR_OVERRIDE_FILE));
+    } catch {
+      raw = null;
+    }
+    return resolveFloor(raw);
+  }
+
+  /** Free and total bytes of the store that holds this workspace's images, plus what the engine calls reclaimable.
+   * macOS: the VM's own disk (`df` on the engine's graph root). Windows: the distro's disk is a sparse virtual disk, so
+   * free space is the smaller of that and the host drive that holds it. */
+  async engineStorage(id: string): Promise<StorageReading> {
+    const script = 'df -B1 --output=size,avail "$(podman info --format "{{.Store.GraphRoot}}")" | tail -1';
+    const df = parseDfBytes((await this.machineSsh(id, script, 30_000)).stdout);
+    if (!df) throw new Error(`could not read storage of machine ${machineName(id)}`);
+    let freeBytes = df.avail;
+    if (this.plat.id === "win32") {
+      const host = this.hostFree(workspacePaths(this.cfg, id).home);
+      if (host !== null) freeBytes = Math.min(freeBytes, host);
+    }
+    let reclaimableBytes: number | null = null;
+    try {
+      reclaimableBytes = parseReclaimableImages((await this.pm(id, ["system", "df", "--format", "json"], 30_000)).stdout);
+    } catch {
+      reclaimableBytes = null;
+    }
+    return { totalBytes: df.size, freeBytes, reclaimableBytes };
+  }
+
+  /** Engine and API version and whether it runs rootless, for Settings > About. Null fields when it could not say. */
+  async engineFacts(id: string): Promise<{ version: string | null; apiVersion: string | null; rootless: boolean | null }> {
+    try {
+      const j = JSON.parse((await this.pm(id, ["info", "--format", "json"], 30_000)).stdout) as {
+        version?: { Version?: string; APIVersion?: string };
+        host?: { security?: { rootless?: boolean } };
+      };
+      return { version: j.version?.Version ?? null, apiVersion: j.version?.APIVersion ?? null, rootless: j.host?.security?.rootless ?? null };
+    } catch {
+      return { version: null, apiVersion: null, rootless: null };
+    }
+  }
+
+  /** Pull the tiny digest-pinned probe image with policy=always, so a copy already on disk cannot hide a dead registry. */
+  async testPull(id: string): Promise<boolean> {
+    return (await this.raw(id, ["--connection", machineName(id), "pull", "--policy=always", "--quiet", TEST_PULL_IMAGE], 120_000)).code === 0;
+  }
+
+  /**
+   * Free up space in ONE workspace: `image prune --all --force` on this workspace's own connection. That removes only
+   * images no container uses. "In use" counts stopped containers too (measured on engine 6.0.2: an installed but stopped
+   * app's image is in the ACTIVE row of `system df` and `images` lists it with Containers=1), so an installed app keeps
+   * its image and starts without a re-pull. Never volumes (no `volume`/`system prune`), never `--external`, never the VM.
+   */
+  async reclaimImages(id: string): Promise<{ removedImages: number; freedBytes: number }> {
+    const before = await this.engineStorage(id);
+    const r = await this.pm(id, ["image", "prune", "--all", "--force"], 600_000);
+    const removedImages = r.stdout.split("\n").filter((l) => /^[0-9a-f]{12,64}$/i.test(l.trim())).length;
+    let freedBytes = 0;
+    try {
+      freedBytes = Math.max(0, (await this.engineStorage(id)).freeBytes - before.freeBytes);
+    } catch {
+      freedBytes = 0;
+    }
+    return { removedImages, freedBytes };
   }
 
   /** Create the in-distro data dirs (no-op on a host layout). Idempotent; needs the machine running. */
@@ -1078,5 +1172,22 @@ export class LocalRuntime {
       if (!rel || rel.startsWith("..") || isAbsolute(rel)) throw new Error(`refusing to remove ${dir}: outside ${root}`);
     }
     return dirs.map(([d]) => d);
+  }
+}
+
+/** `df -B1 --output=size,avail` data line: "<size> <avail>". */
+export function parseDfBytes(out: string): { size: number; avail: number } | null {
+  const m = /^\s*(\d+)\s+(\d+)\s*$/m.exec(out);
+  return m ? { size: Number(m[1]), avail: Number(m[2]) } : null;
+}
+
+/** `podman system df --format json`: the Images row's RawReclaimable. */
+export function parseReclaimableImages(stdout: string): number | null {
+  try {
+    const rows = JSON.parse(stdout) as Array<{ Type?: string; RawReclaimable?: number }>;
+    const v = rows.find((r) => r.Type === "Images")?.RawReclaimable;
+    return typeof v === "number" && v >= 0 ? v : null;
+  } catch {
+    return null;
   }
 }
