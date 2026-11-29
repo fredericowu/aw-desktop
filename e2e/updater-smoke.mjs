@@ -15,7 +15,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const TYPEERROR_RE = /Cannot set properties of undefined/;
+export const TYPEERROR_RE = /TypeError: Cannot set properties of undefined \(setting 'logger'\)/;
 const DOWNLOAD_RE = /Downloading update|update-downloaded|download-progress|installs on restart/i;
 
 /** Entries written by appendDiagnostic: "[iso] updater code=<code> acct=<tag>\n<body>", blank-line separated. */
@@ -76,6 +76,16 @@ async function latestTag(owner, repo) {
   return decodeURIComponent(m[1]);
 }
 
+/** The version electron-updater actually compares is the one INSIDE the platform manifest, not the tag. */
+async function manifestVersion(owner, repo, tag) {
+  const name = process.platform === "darwin" ? "latest-mac.yml" : "latest.yml";
+  const res = await fetch(`https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/${name}`, { signal: AbortSignal.timeout(30_000) });
+  if (!res.ok) throw new Error(`${name} for ${tag}: HTTP ${res.status}`);
+  const v = /^version:\s*["']?([^\s"']+)/m.exec(await res.text())?.[1];
+  if (!v) throw new Error(`${name} for ${tag} has no version`);
+  return v;
+}
+
 function arg(argv, name, dflt) {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 ? argv[i + 1] : dflt;
@@ -113,23 +123,28 @@ async function main() {
   // Fail safe BEFORE launching: if the feed could offer this build an update, autoDownload would fetch it.
   let tag;
   try { tag = await latestTag(cfg.owner, cfg.repo); } catch (e) { console.error(`HARNESS FAILURE (cannot prove the feed is safe): ${e.message}`); return 1; }
-  console.log(`releases/latest = ${tag}; app = ${appVersion}`);
-  writeFileSync(join(out, "feed.txt"), `latest=${tag}\napp=${appVersion}\n`);
-  if (!feedIsOlder(tag, appVersion)) { console.error(`REFUSED: feed ${tag} is not older than ${appVersion}; the app could download an update`); return 2; }
+  let feedVersion;
+  try { feedVersion = await manifestVersion(cfg.owner, cfg.repo, tag); } catch (e) { console.error(`HARNESS FAILURE (cannot prove the feed is safe): ${e.message}`); return 1; }
+  console.log(`releases/latest = ${tag}; manifest version = ${feedVersion}; app = ${appVersion}`);
+  writeFileSync(join(out, "feed.txt"), `latest=${tag}\nmanifest=${feedVersion}\napp=${appVersion}\n`);
+  if (!feedIsOlder(tag, appVersion) || !feedIsOlder(feedVersion, appVersion)) { console.error(`REFUSED: feed ${tag} (manifest ${feedVersion}) is not older than ${appVersion}; the app could download an update`); return 2; }
 
   mkdirSync(userData, { recursive: true });
   const logFile = join(userData, "diagnostics.log");
+  if (existsSync(logFile)) { console.error(`HARNESS FAILURE: ${logFile} already exists; --user-data must be a fresh profile`); return 1; }
   // Exactly one instance: index.ts quits any second instance on the single-instance lock.
   const launch = process.platform === "darwin" ? ["open", ["-n", "-W", app, "--args", `--user-data-dir=${userData}`]] : [app, [`--user-data-dir=${userData}`]];
+  // Read by src/main/updater.ts: the check still reaches the live feed, but autoDownload is switched off.
+  const smokeEnv = { ...process.env, AW_UPDATER_NO_DOWNLOAD: "1" };
   let child = null;
   let verdict = { ok: false, reasons: ["timed out with no updater result or error: startup/Keychain hang is a harness failure"], settled: false };
   let entries = [];
   const started = Date.now();
   if (process.platform === "darwin") {
     // `open` detaches the app; run the Mach-O directly so we own the PID.
-    child = spawn(join(app, "Contents", "MacOS", "AW Desktop"), [`--user-data-dir=${userData}`], { stdio: "ignore" });
+    child = spawn(join(app, "Contents", "MacOS", "AW Desktop"), [`--user-data-dir=${userData}`], { stdio: "ignore", env: smokeEnv });
   } else {
-    child = spawn(launch[0], launch[1], { stdio: "ignore" });
+    child = spawn(launch[0], launch[1], { stdio: "ignore", env: smokeEnv });
   }
   let exited = null;
   child.on("exit", (code, sig) => { exited = `${code ?? sig}`; });

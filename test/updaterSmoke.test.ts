@@ -14,8 +14,12 @@ describe("updater smoke harness", () => {
     expect(evaluate(parseEntries(log), "pass").ok).toBe(false);
     expect(evaluate(parseEntries(log), "typeerror").ok).toBe(true);
   });
+  it("typeerror control rejects an unrelated TypeError", () => {
+    const log = e("error", "TypeError: Cannot set properties of undefined (setting 'autoDownload')");
+    expect(evaluate(parseEntries(log), "typeerror").ok).toBe(false);
+  });
   it("typeerror control fails if a result was recorded", () => {
-    const log = e("error", "Cannot set properties of undefined") + e("result", "latest feed version 1.0.0");
+    const log = e("error", "TypeError: Cannot set properties of undefined (setting 'logger')") + e("result", "latest feed version 1.0.0");
     expect(evaluate(parseEntries(log), "typeerror").ok).toBe(false);
   });
   it("fails when result precedes check or nothing is logged", () => {
