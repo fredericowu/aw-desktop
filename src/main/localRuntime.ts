@@ -258,8 +258,16 @@ export interface RuntimeDeps {
 export const WINDOWS_DISK_OVERHEAD_BYTES = 512 * 1024 ** 2;
 const DISK_FILE_NAME = "ext4.vhdx";
 
+/** Physical bytes of a file. Windows reports no block count (libuv leaves it 0) and a WSL vhdx is not sparse, so its size
+ * is what is allocated. Elsewhere `blocks` is authoritative INCLUDING a measured zero (a sparse file); a missing count is
+ * unknown (-1, so the caller grants no credit). */
+export function allocatedBytes(st: { size: number; blocks?: number }, platform: string): number {
+  if (platform === "win32") return st.size;
+  return typeof st.blocks === "number" ? st.blocks * 512 : -1;
+}
+
 /** The one disk file named ext4.vhdx under `home` (bounded walk, symlinks not followed), its allocated size; null on zero or several. */
-export function findDiskFileBytes(home: string): number | null {
+export function findDiskFileBytes(home: string, platform: string = process.platform): number | null {
   const found: number[] = [];
   const walk = (dir: string, depth: number): void => {
     if (depth > 12 || found.length > 1) return;
@@ -276,7 +284,7 @@ export function findDiskFileBytes(home: string): number | null {
       else if (e.isFile() && e.name.toLowerCase() === DISK_FILE_NAME) {
         try {
           const st = statSync(p);
-          found.push(st.blocks ? st.blocks * 512 : st.size); // blocks is 0 on Windows: size is the allocated size of a non-sparse vhdx
+          found.push(allocatedBytes(st, platform));
         } catch {
           found.push(-1);
         }

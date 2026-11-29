@@ -12,6 +12,7 @@ import {
   postgresRunArgs,
   redisRunArgs,
   WINDOWS_DISK_OVERHEAD_BYTES,
+  allocatedBytes,
   findDiskFileBytes,
   workspacePaths,
   workspaceRunArgs,
@@ -19,7 +20,7 @@ import {
   type RunResult,
   type RuntimeConfig,
 } from "../src/main/localRuntime";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { windowsPlatform, darwinPlatform } from "../src/main/enginePlatform";
@@ -457,16 +458,34 @@ describe("engine storage on windows (card 4265bf3b)", () => {
     it("the credit never lifts free above the guest's own free", async () => {
       expect((await mkc(900 * GIB, 1 * GIB, 800 * GIB).engineStorage("localaaa")).freeBytes).toBe(900 * GIB);
     });
+    it("allocatedBytes keeps a measured zero off Windows and treats a missing count as unknown", () => {
+      expect(allocatedBytes({ size: 50 * GIB, blocks: 0 }, "linux")).toBe(0);
+      expect(allocatedBytes({ size: 50 * GIB }, "linux")).toBe(-1);
+      expect(allocatedBytes({ size: 6 * GIB, blocks: 0 }, "win32")).toBe(6 * GIB);
+      expect(allocatedBytes({ size: 8192, blocks: 8 }, "darwin")).toBe(4096);
+    });
+    it("a sparse file with zero allocation is a zero size, not its logical length", () => {
+      const d = mkdtempSync(join(tmpdir(), "awd-sparse-"));
+      try {
+        mkdirSync(join(d, "a"));
+        const f = join(d, "a", "ext4.vhdx");
+        writeFileSync(f, "");
+        truncateSync(f, 50 * GIB);
+        expect(findDiskFileBytes(d, "linux")).toBeLessThan(GIB);
+      } finally {
+        rmSync(d, { recursive: true, force: true });
+      }
+    });
     it("findDiskFileBytes: one match under home counts, zero or several give null, symlinks are not followed", () => {
       const d = mkdtempSync(join(tmpdir(), "awd-vhdx-"));
       try {
-        expect(findDiskFileBytes(d)).toBeNull();
+        expect(findDiskFileBytes(d, "win32")).toBeNull();
         mkdirSync(join(d, "a", "b"), { recursive: true });
         writeFileSync(join(d, "a", "b", "ext4.vhdx"), "x".repeat(4096));
-        expect(findDiskFileBytes(d)).toBeGreaterThan(0);
+        expect(findDiskFileBytes(d, "win32")).toBeGreaterThan(0);
         mkdirSync(join(d, "c"));
         writeFileSync(join(d, "c", "EXT4.VHDX"), "y");
-        expect(findDiskFileBytes(d)).toBeNull();
+        expect(findDiskFileBytes(d, "win32")).toBeNull();
       } finally {
         rmSync(d, { recursive: true, force: true });
       }

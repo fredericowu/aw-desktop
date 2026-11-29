@@ -76,6 +76,7 @@ export const ENGINE_PREFLIGHT_COPY = {
   bannerAction: "Free up space",
   bannerWorking: "Freeing up space...",
   reclaimFailed: "Couldn't free up space. Try again, or copy details for support.",
+  reclaimUnverified: "Free up space ran, but the result could not be checked. Try again to see how much storage is left.",
   bannerStillLow: "This workspace is still low on storage after freeing up space.",
 } as const;
 

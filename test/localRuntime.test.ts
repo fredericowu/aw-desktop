@@ -474,6 +474,18 @@ describe("reclaimImages boundaries", () => {
     });
     expect(await rt.reclaimImages("localaaa")).toEqual({ removedImages: 2, freedBytes: 16_000_000_000, freeBytes: 20_000_000_000 });
   });
+  it("a successful prune followed by a failed storage probe reports an unknown free reading, not zero", async () => {
+    let pruned = false;
+    const { rt } = storageHarness((a) => {
+      if (a.includes("prune")) {
+        pruned = true;
+        return ok("0727f2aadb71aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+      }
+      if (a.includes("ssh") && pruned) return { code: 1, stdout: "", stderr: "timeout" };
+      return undefined;
+    });
+    expect(await rt.reclaimImages("localaaa")).toEqual({ removedImages: 1, freedBytes: 0, freeBytes: null });
+  });
   it("a failing prune throws and does not pretend it freed anything", async () => {
     const { rt } = storageHarness((a) => (a.includes("prune") ? { code: 125, stdout: "", stderr: "in use" } : undefined));
     await expect(rt.reclaimImages("localaaa")).rejects.toBeInstanceOf(PodmanCommandError);
