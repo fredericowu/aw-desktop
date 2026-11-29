@@ -14,7 +14,7 @@ import { execFile } from "node:child_process";
 import { darwinPlatform, type EnginePlatform } from "./enginePlatform";
 import { get as httpGet } from "node:http";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, relative, isAbsolute } from "node:path";
 import type { LocalWorkspace } from "./localRegistry";
 import { FLOOR_OVERRIDE_FILE, resolveFloor, type Floor, type StorageReading } from "./enginePreflight";
@@ -244,9 +244,55 @@ export interface RuntimeDeps {
   sleep?: (ms: number) => Promise<void>;
   newSecret?: () => string;
   now?: () => number;
-  /** Free bytes of the host filesystem holding `dir`, or null when unknown. Windows only: all WSL distros live in one
-   * VHDX on the host, so the distro's own df shows the virtual disk's ceiling, not what is really left. */
+  /** Free bytes of the host filesystem holding `dir`, or null when unknown. On Windows the distro's own df
+   * shows the virtual disk's ceiling, not what is really left. (QA saw one ext4.vhdx per workspace home, so the
+   * old "all distros share one VHDX" note is not what was measured.) */
   hostFreeBytes?: (dir: string) => number | null;
+  /** Allocated bytes of THIS workspace's own WSL disk file (ext4.vhdx), found under its own `home` only, or null when
+   * it is not found exactly once. Windows only. Null means no credit for space free inside the file. */
+  diskFileBytes?: (home: string) => number | null;
+}
+
+/** Bytes the Windows disk file holds beyond the guest's "used" (filesystem journal and tables), subtracted from the
+ * credit so a fresh workspace gets about none. [W0-unverified] a starting value: measure on a fixture and correct. */
+export const WINDOWS_DISK_OVERHEAD_BYTES = 512 * 1024 ** 2;
+const DISK_FILE_NAME = "ext4.vhdx";
+
+/** Physical bytes of a file. Windows reports no block count (libuv leaves it 0) and a WSL vhdx is not sparse, so its size
+ * is what is allocated. Elsewhere `blocks` is authoritative INCLUDING a measured zero (a sparse file); a missing count is
+ * unknown (-1, so the caller grants no credit). */
+export function allocatedBytes(st: { size: number; blocks?: number }, platform: string): number {
+  if (platform === "win32") return st.size;
+  return typeof st.blocks === "number" ? st.blocks * 512 : -1;
+}
+
+/** The one disk file named ext4.vhdx under `home` (bounded walk, symlinks not followed), its allocated size; null on zero or several. */
+export function findDiskFileBytes(home: string, platform: string = process.platform): number | null {
+  const found: number[] = [];
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 12 || found.length > 1) return;
+    let ents;
+    try {
+      ents = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      if (e.isSymbolicLink()) continue;
+      const p = join(dir, e.name);
+      if (e.isDirectory()) walk(p, depth + 1);
+      else if (e.isFile() && e.name.toLowerCase() === DISK_FILE_NAME) {
+        try {
+          const st = statSync(p);
+          found.push(allocatedBytes(st, platform));
+        } catch {
+          found.push(-1);
+        }
+      }
+    }
+  };
+  walk(home, 0);
+  return found.length === 1 && found[0] >= 0 ? found[0] : null;
 }
 
 export const machineName = (id: string) => `aw-${id}`;
@@ -460,6 +506,7 @@ export class LocalRuntime {
   private readonly secret: () => string;
   private readonly clock: () => number;
   private readonly hostFree: (dir: string) => number | null;
+  private readonly diskFile: (home: string) => number | null;
 
   constructor(
     private readonly cfg: RuntimeConfig,
@@ -481,6 +528,7 @@ export class LocalRuntime {
           return null;
         }
       });
+    this.diskFile = deps.diskFileBytes ?? findDiskFileBytes;
   }
 
   private get plat(): EnginePlatform {
@@ -621,13 +669,22 @@ export class LocalRuntime {
    * The VM's disk is a sparse file on the host volume (macOS and Windows alike), so
    * free space is the smaller of the engine's `df` on its graph root and the host volume that holds it. */
   async engineStorage(id: string): Promise<StorageReading> {
-    const script = 'df -B1 --output=size,avail "$(podman info --format "{{.Store.GraphRoot}}")" | tail -1';
+    const script = 'df -B1 --output=size,avail,used "$(podman info --format "{{.Store.GraphRoot}}")" | tail -1';
     const df = parseDfBytes((await this.machineSsh(id, script, 30_000)).stdout);
     if (!df) throw new Error(`could not read storage of machine ${machineName(id)}`);
     let freeBytes = df.avail;
     // The VM disk is a sparse file on the host volume on both platforms, so the host volume caps what is really free.
     const host = this.hostFree(workspacePaths(this.cfg, id).home);
-    if (host !== null) freeBytes = Math.min(freeBytes, host);
+    if (host !== null) {
+      // Windows: freeing space inside the workspace's disk file never shrinks the file, so the host drive does not move.
+      // What the file already occupies beyond what the guest uses is space an install reuses before the file grows.
+      let credit = 0;
+      if (this.plat.dataLayout === "distro" && df.used !== null) {
+        const file = this.diskFile(workspacePaths(this.cfg, id).home);
+        if (file !== null) credit = Math.max(0, file - df.used - WINDOWS_DISK_OVERHEAD_BYTES);
+      }
+      freeBytes = Math.min(freeBytes, host + credit);
+    }
     let reclaimableBytes: number | null = null;
     try {
       reclaimableBytes = parseReclaimableImages((await this.pm(id, ["system", "df", "--format", "json"], 30_000)).stdout);
@@ -661,17 +718,19 @@ export class LocalRuntime {
    * app's image is in the ACTIVE row of `system df` and `images` lists it with Containers=1), so an installed app keeps
    * its image and starts without a re-pull. Never volumes (no `volume`/`system prune`), never `--external`, never the VM.
    */
-  async reclaimImages(id: string): Promise<{ removedImages: number; freedBytes: number }> {
+  async reclaimImages(id: string): Promise<{ removedImages: number; freedBytes: number; freeBytes: number | null }> {
     const before = await this.engineStorage(id);
     const r = await this.pm(id, ["image", "prune", "--all", "--force"], 600_000);
     const removedImages = r.stdout.split("\n").filter((l) => /^[0-9a-f]{12,64}$/i.test(l.trim())).length;
     let freedBytes = 0;
+    let freeBytes: number | null = null;
     try {
-      freedBytes = Math.max(0, (await this.engineStorage(id)).freeBytes - before.freeBytes);
+      freeBytes = (await this.engineStorage(id)).freeBytes;
+      freedBytes = Math.max(0, freeBytes - before.freeBytes);
     } catch {
       freedBytes = 0;
     }
-    return { removedImages, freedBytes };
+    return { removedImages, freedBytes, freeBytes };
   }
 
   /** Create the in-distro data dirs (no-op on a host layout). Idempotent; needs the machine running. */
@@ -1174,10 +1233,10 @@ export class LocalRuntime {
   }
 }
 
-/** `df -B1 --output=size,avail` data line: "<size> <avail>". */
-export function parseDfBytes(out: string): { size: number; avail: number } | null {
-  const m = /^\s*(\d+)\s+(\d+)\s*$/m.exec(out);
-  return m ? { size: Number(m[1]), avail: Number(m[2]) } : null;
+/** `df -B1 --output=size,avail,used` data line: "<size> <avail> <used>" (used absent on a two-column line). */
+export function parseDfBytes(out: string): { size: number; avail: number; used: number | null } | null {
+  const m = /^\s*(\d+)\s+(\d+)(?:\s+(\d+))?\s*$/m.exec(out);
+  return m ? { size: Number(m[1]), avail: Number(m[2]), used: m[3] === undefined ? null : Number(m[3]) } : null;
 }
 
 /** `podman system df --format json`: the Images row's RawReclaimable. */

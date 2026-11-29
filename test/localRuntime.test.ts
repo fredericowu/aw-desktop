@@ -358,8 +358,9 @@ function storageHarness(over: (args: string[]) => RunResult | undefined = () => 
 
 describe("engine storage", () => {
   it("parses df and the engine's reclaimable image bytes", () => {
-    expect(parseDfBytes("42254139392 4394360832\n")).toEqual({ size: 42254139392, avail: 4394360832 });
-    expect(parseDfBytes("Size Avail\n1 2\n")).toEqual({ size: 1, avail: 2 });
+    expect(parseDfBytes("42254139392 4394360832\n")).toEqual({ size: 42254139392, avail: 4394360832, used: null });
+    expect(parseDfBytes("42254139392 4394360832 7\n")).toEqual({ size: 42254139392, avail: 4394360832, used: 7 });
+    expect(parseDfBytes("Size Avail\n1 2\n")).toEqual({ size: 1, avail: 2, used: null });
     expect(parseDfBytes("df: no such file")).toBeNull();
     expect(parseDfBytes("")).toBeNull();
     expect(parseReclaimableImages(MEASURED_SYSTEM_DF)).toBe(24297234322);
@@ -471,7 +472,19 @@ describe("reclaimImages boundaries", () => {
       }
       return undefined;
     });
-    expect(await rt.reclaimImages("localaaa")).toEqual({ removedImages: 2, freedBytes: 16_000_000_000 });
+    expect(await rt.reclaimImages("localaaa")).toEqual({ removedImages: 2, freedBytes: 16_000_000_000, freeBytes: 20_000_000_000 });
+  });
+  it("a successful prune followed by a failed storage probe reports an unknown free reading, not zero", async () => {
+    let pruned = false;
+    const { rt } = storageHarness((a) => {
+      if (a.includes("prune")) {
+        pruned = true;
+        return ok("0727f2aadb71aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+      }
+      if (a.includes("ssh") && pruned) return { code: 1, stdout: "", stderr: "timeout" };
+      return undefined;
+    });
+    expect(await rt.reclaimImages("localaaa")).toEqual({ removedImages: 1, freedBytes: 0, freeBytes: null });
   });
   it("a failing prune throws and does not pretend it freed anything", async () => {
     const { rt } = storageHarness((a) => (a.includes("prune") ? { code: 125, stdout: "", stderr: "in use" } : undefined));

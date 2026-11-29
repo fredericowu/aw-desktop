@@ -11,12 +11,18 @@ import {
   podmanEnv,
   postgresRunArgs,
   redisRunArgs,
+  WINDOWS_DISK_OVERHEAD_BYTES,
+  allocatedBytes,
+  findDiskFileBytes,
   workspacePaths,
   workspaceRunArgs,
   type FsOps,
   type RunResult,
   type RuntimeConfig,
 } from "../src/main/localRuntime";
+import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { windowsPlatform, darwinPlatform } from "../src/main/enginePlatform";
 import { LocalRegistry, probeLoopbackPortBothFamilies, type RegistryStore } from "../src/main/localRegistry";
 import type { LocalWorkspace } from "../src/main/localRegistry";
@@ -429,6 +435,61 @@ describe("engine storage on windows (card 4265bf3b)", () => {
   it("free space is the smaller of the distro's virtual disk and the HOST drive that holds it", async () => {
     expect((await mk(30 * GIB).engineStorage("localaaa")).freeBytes).toBe(30 * GIB);
     expect((await mk(2000 * GIB, 40 * GIB).engineStorage("localaaa")).freeBytes).toBe(40 * GIB);
+  });
+  describe("credit for space free inside the workspace's own disk file", () => {
+    const mkc = (file: number | null, used: number, host = 30 * GIB) =>
+      new LocalRuntime(win, {
+        hostFreeBytes: () => host,
+        diskFileBytes: () => file,
+        run: async (_c, args) => (args.includes("ssh") ? ok(`${1000 * GIB} ${900 * GIB} ${used}\n`) : ok("[]")),
+      });
+    it("credits file size minus guest used minus the fixed overhead on top of the host drive", async () => {
+      expect((await mkc(6 * GIB, 4 * GIB).engineStorage("localaaa")).freeBytes).toBe(30 * GIB + 2 * GIB - WINDOWS_DISK_OVERHEAD_BYTES);
+    });
+    it("a fresh workspace is within 0.2 GiB of zero credit when overhead covers the file's slack", async () => {
+      const fresh = (await mkc(4 * GIB + WINDOWS_DISK_OVERHEAD_BYTES, 4 * GIB).engineStorage("localaaa")).freeBytes;
+      expect(Math.abs(fresh - 30 * GIB)).toBeLessThan(0.2 * GIB);
+    });
+    it("no credit when the file is not found exactly once, or the guest used is unknown", async () => {
+      expect((await mkc(null, 4 * GIB).engineStorage("localaaa")).freeBytes).toBe(30 * GIB);
+      const rt = new LocalRuntime(win, { hostFreeBytes: () => 30 * GIB, diskFileBytes: () => 6 * GIB, run: async (_c, a) => (a.includes("ssh") ? ok(`${1000 * GIB} ${900 * GIB}\n`) : ok("[]")) });
+      expect((await rt.engineStorage("localaaa")).freeBytes).toBe(30 * GIB);
+    });
+    it("the credit never lifts free above the guest's own free", async () => {
+      expect((await mkc(900 * GIB, 1 * GIB, 800 * GIB).engineStorage("localaaa")).freeBytes).toBe(900 * GIB);
+    });
+    it("allocatedBytes keeps a measured zero off Windows and treats a missing count as unknown", () => {
+      expect(allocatedBytes({ size: 50 * GIB, blocks: 0 }, "linux")).toBe(0);
+      expect(allocatedBytes({ size: 50 * GIB }, "linux")).toBe(-1);
+      expect(allocatedBytes({ size: 6 * GIB, blocks: 0 }, "win32")).toBe(6 * GIB);
+      expect(allocatedBytes({ size: 8192, blocks: 8 }, "darwin")).toBe(4096);
+    });
+    it("a sparse file with zero allocation is a zero size, not its logical length", () => {
+      const d = mkdtempSync(join(tmpdir(), "awd-sparse-"));
+      try {
+        mkdirSync(join(d, "a"));
+        const f = join(d, "a", "ext4.vhdx");
+        writeFileSync(f, "");
+        truncateSync(f, 50 * GIB);
+        expect(findDiskFileBytes(d, "linux")).toBeLessThan(GIB);
+      } finally {
+        rmSync(d, { recursive: true, force: true });
+      }
+    });
+    it("findDiskFileBytes: one match under home counts, zero or several give null, symlinks are not followed", () => {
+      const d = mkdtempSync(join(tmpdir(), "awd-vhdx-"));
+      try {
+        expect(findDiskFileBytes(d, "win32")).toBeNull();
+        mkdirSync(join(d, "a", "b"), { recursive: true });
+        writeFileSync(join(d, "a", "b", "ext4.vhdx"), "x".repeat(4096));
+        expect(findDiskFileBytes(d, "win32")).toBeGreaterThan(0);
+        mkdirSync(join(d, "c"));
+        writeFileSync(join(d, "c", "EXT4.VHDX"), "y");
+        expect(findDiskFileBytes(d, "win32")).toBeNull();
+      } finally {
+        rmSync(d, { recursive: true, force: true });
+      }
+    });
   });
   it("an unreadable host drive falls back to the distro's own reading", async () => {
     expect((await mk(null).engineStorage("localaaa")).freeBytes).toBe(900 * GIB);

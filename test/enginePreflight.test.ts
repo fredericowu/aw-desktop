@@ -61,6 +61,9 @@ describe("preflight order, first failure wins", () => {
     expect(r).toEqual({
       ok: false,
       code: "engine_low_space",
+      free_bytes: 4 * GIB,
+      floor_bytes: 10 * GIB,
+      shortfall_bytes: 6 * GIB,
       message: lowSpaceCopy(4 * GIB, 10 * GIB),
       action: { kind: "free_up_space", label: ENGINE_PREFLIGHT_COPY.actions.free_up_space },
     });

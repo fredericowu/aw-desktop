@@ -42,7 +42,26 @@ describe("user-facing wording", () => {
   });
 
   it("low space copy gives the measured and the required numbers", () => {
-    expect(lowSpaceCopy(4.1 * 1024 ** 3, 10 * 1024 ** 3)).toBe("This workspace has 4 GB of storage left and apps need at least 10 GB to install safely. Free up space, then try again.");
+    expect(lowSpaceCopy(4.1 * 1024 ** 3, 10 * 1024 ** 3)).toBe("This workspace has 4 GB of storage left and apps need at least 10 GB to install safely (about 6 GB more). Free up space, then try again.");
+  });
+
+  it("free and required never render the same when blocked (QA: 43.92 GiB vs a 44 floor)", () => {
+    const G = 1024 ** 3;
+    const m = /has (.+?) of storage left and apps need at least (.+?) to install safely \(about (.+?) more\)/;
+    const pair = (free: number, req: number) => m.exec(lowSpaceCopy(free, req))!.slice(1, 4);
+    expect(pair(43.92 * G, 44 * G)).toEqual(["43.9 GB", "44.0 GB", "0.1 GB"]);
+    expect(pair(46_796_341_248, 46_796_341_248 + 0.3 * G)).toEqual(["43.5 GB", "43.9 GB", "0.3 GB"]);
+    expect(pair(43.999 * G, 44 * G)).toEqual(["45054 MB", "45056 MB", "2 MB"]);
+    expect(pair(44 * G - 4 * 1024 ** 2, 44 * G)).toEqual(["45052 MB", "45056 MB", "4 MB"]);
+  });
+
+  it("reclaim message follows the measured change and never claims success on zero", () => {
+    expect(reclaimedCopy(0)).toBe("Nothing more could be freed.");
+    expect(reclaimedCopy(0, 5 * 1024 ** 3)).toBe("Nothing more could be freed. Apps still need about 5 GB more free storage to install.");
+    expect(reclaimedCopy(1024 ** 2 - 1)).toBe("Nothing more could be freed.");
+    expect(reclaimedCopy(300 * 1024 ** 2)).toBe("Freed up 300 MB.");
+    expect(reclaimedCopy(1.55 * 1024 ** 3)).toBe("Freed up 1.5 GB.");
+    expect(reclaimedCopy(0)).not.toMatch(/Freed up/);
   });
 
   it("all five ADR codes have copy", () => {
