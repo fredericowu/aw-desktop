@@ -500,6 +500,8 @@ export interface StartOptions {
 
 export class LocalRuntime {
   private readonly run: Runner;
+  /** Workspaces already restarted once in this process to pick up the cgroup patch. */
+  private readonly controllerRestarted = new Set<string>();
   private readonly fs: FsOps;
   private readonly status: (url: string) => Promise<number>;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -661,8 +663,12 @@ export class LocalRuntime {
     // workspace's own TMPDIR, so only its own sockets are touched.
     const n = machineName(id);
     for (const sock of [`${n}-gvproxy.sock`, `${n}-api.sock`, `${n}.sock`]) this.fs.rmrf(join(p.tmp, "podman", sock));
-    await this.patchDistroBootstrap(id);
+    const patched = await this.patchDistroBootstrap(id);
     await this.machineCmd(id, ["machine", "start", machineName(id)], 300_000);
+    // The bootstrap runs systemd in the plain cgroup if the move fails (the workspace still starts, by design), so say so.
+    if (this.plat.distroBootstrap && !(await this.engineHasControllers(id))) {
+      console.warn(`[localRuntime] ${machineName(id)}: engine has no memory/pids control after start (bootstrap patched: ${patched}); container limits will not be enforced`);
+    }
   }
   async machineStop(id: string): Promise<void> {
     await this.machineCmd(id, ["machine", "stop", machineName(id)], 120_000);
@@ -911,13 +917,18 @@ export class LocalRuntime {
       }
       running = false;
     }
-    if (running && this.plat.distroBootstrap && !(await this.engineHasControllers(id))) {
+    if (running && this.plat.distroBootstrap && !this.controllerRestarted.has(id) && !(await this.engineHasControllers(id))) {
       // A machine started before the cgroup patch has systemd in a controller-less cgroup: one stop/start picks it up.
-      try {
-        await this.machineStop(id);
-        running = false;
-      } catch {
-        // could not stop it: carry on with the engine as it is (limits stay unenforced) rather than block the workspace
+      // Only when the patch is confirmed installed (the distro is up, so wsl.exe can reach it), and at most once per
+      // process, so a failed patch or a start that still lacks controllers never turns into a restart loop.
+      this.controllerRestarted.add(id);
+      if (await this.patchDistroBootstrap(id)) {
+        try {
+          await this.machineStop(id);
+          running = false;
+        } catch {
+          // could not stop it: carry on with the engine as it is (limits stay unenforced) rather than block the workspace
+        }
       }
     }
     if (!running) await this.machineStart(id);

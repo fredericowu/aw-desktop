@@ -581,4 +581,42 @@ describe("windows cgroup delegation (card 4275bf3b)", () => {
     const down = new LocalRuntime(winEnvCfg, { fs: noopFs, run: async () => ({ code: 125, stdout: "", stderr: "down" }) });
     expect(await down.engineHasControllers("localaaa")).toBe(true);
   });
+  it("never stops a running machine when the patch cannot be installed", async () => {
+    const calls: string[] = [];
+    const rt = new LocalRuntime(winEnvCfg, {
+      fs: noopFs,
+      run: async (c, a) => {
+        const j = a.join(" ");
+        calls.push(j);
+        if (/wsl\.exe$/i.test(c)) return { code: 1, stdout: "", stderr: "boom" };
+        if (j.includes("machine list") && j.includes("Running")) return ok("aw-localaaa true");
+        if (j.includes("machine list")) return ok("aw-localaaa");
+        if (j.includes("CgroupControllers")) return ok("[]");
+        return ok();
+      },
+    });
+    await rt.start(mkWs("localaaa")).catch(() => undefined);
+    await rt.start(mkWs("localaaa")).catch(() => undefined);
+    expect(calls).not.toContain("machine stop aw-localaaa");
+  });
+  it("restarts for controllers at most once per process", async () => {
+    const calls: string[] = [];
+    let running = true;
+    const rt = new LocalRuntime(winEnvCfg, {
+      fs: noopFs,
+      run: async (_c, a) => {
+        const j = a.join(" ");
+        calls.push(j);
+        if (j.includes("machine list") && j.includes("Running")) return ok(`aw-localaaa ${running}`);
+        if (j.includes("machine list")) return ok("aw-localaaa");
+        if (j === "machine stop aw-localaaa") running = false;
+        if (j === "machine start aw-localaaa") running = true;
+        if (j.includes("CgroupControllers")) return ok("[]");
+        return ok();
+      },
+    });
+    await rt.start(mkWs("localaaa")).catch(() => undefined);
+    await rt.start(mkWs("localaaa")).catch(() => undefined);
+    expect(calls.filter((c) => c === "machine stop aw-localaaa")).toHaveLength(1);
+  });
 });
