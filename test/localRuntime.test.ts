@@ -491,3 +491,110 @@ describe("reclaimImages boundaries", () => {
     await expect(rt.reclaimImages("localaaa")).rejects.toBeInstanceOf(PodmanCommandError);
   });
 });
+
+// ---- growing the VM disk (card 4285bf3b) ----
+import { DISK_GROW_HOST_RESERVE_BYTES, GrowDiskError, parseMachineDiskGiB } from "../src/main/localRuntime";
+
+const GIB_ = 1024 ** 3;
+const inspect = (disk: number | null) => JSON.stringify([{ Name: "aw-localaaa", Resources: { CPUs: 2, Memory: 4096, ...(disk === null ? {} : { DiskSize: disk }) } }]);
+
+/** A machine at `disk` GiB that really takes `machine set --disk-size`, so the post-set inspect reflects it. */
+function growHarness(disk: number | null, hostFree: number | null, setCode = 0) {
+  let size = disk;
+  const h = storageHarness((args) => {
+    const j = args.join(" ");
+    if (j.includes("machine inspect")) return ok(inspect(size));
+    if (j.includes("machine list")) return ok("aw-localaaa true\n");
+    if (j.includes("machine set")) {
+      if (setCode !== 0) return { code: setCode, stdout: "", stderr: "boom" };
+      size = Number(args[args.indexOf("--disk-size") + 1]);
+      return ok();
+    }
+    return undefined;
+  }, {}, hostFree);
+  const sets = () => h.calls.filter((c) => c.args.includes("set") && c.args.includes("machine"));
+  const stops = () => h.calls.filter((c) => c.args.includes("stop") && c.args.includes("machine"));
+  return { ...h, sets, stops };
+}
+const refusal = async (p: Promise<unknown>): Promise<string> => {
+  try {
+    await p;
+  } catch (e) {
+    return e instanceof GrowDiskError ? e.code : `other:${String(e)}`;
+  }
+  return "resolved";
+};
+
+describe("growing the VM disk", () => {
+  it("reads DiskSize from machine inspect, null when absent or garbage", () => {
+    expect(parseMachineDiskGiB(inspect(40))).toBe(40);
+    expect(parseMachineDiskGiB(inspect(null))).toBeNull();
+    expect(parseMachineDiskGiB("nope")).toBeNull();
+    expect(parseMachineDiskGiB("[]")).toBeNull();
+  });
+  it("stops the workspace and machine, sets the larger size on THIS machine only, and verifies it", async () => {
+    const { rt, calls, sets, stops } = growHarness(40, 500 * GIB_);
+    expect(await rt.growDisk("localaaa", 80)).toEqual({ previousGiB: 40, newGiB: 80 });
+    expect(sets()).toHaveLength(1);
+    expect(sets()[0]!.args).toEqual(["machine", "set", "--disk-size", "80", "aw-localaaa"]);
+    expect(stops()).toHaveLength(1);
+    const order = calls.map((c) => c.args.join(" "));
+    expect(order.findIndex((a) => a.includes("machine stop"))).toBeLessThan(order.findIndex((a) => a.includes("machine set")));
+    for (const c of calls) {
+      expect(c.args).not.toContain("rm");
+      expect(c.args).not.toContain("reset");
+      expect(c.args.join(" ")).not.toMatch(/machine (rm|reset|init)|volume|system prune/);
+      expect(c.env.HOME).toBe(workspacePaths(cfg, "localaaa").home);
+    }
+  });
+  it.each([[40], [39], [1]])("refuses a size that is not larger than the current 40 GiB (%i) and touches nothing", async (target) => {
+    const { rt, calls, sets, stops } = growHarness(40, 500 * GIB_);
+    expect(await refusal(rt.growDisk("localaaa", target))).toBe("not_larger");
+    expect(sets()).toHaveLength(0);
+    expect(stops()).toHaveLength(0);
+    expect(calls.every((c) => c.args.includes("inspect"))).toBe(true);
+  });
+  it.each([[0], [-5], [80.5], [Number.NaN], [5000]])("refuses an invalid size (%s) before reading anything", async (target) => {
+    const { rt, calls } = growHarness(40, 500 * GIB_);
+    expect(await refusal(rt.growDisk("localaaa", target))).toBe("invalid_size");
+    expect(calls).toHaveLength(0);
+  });
+  it("refuses when the current size cannot be read", async () => {
+    const { rt, sets, stops } = growHarness(null, 500 * GIB_);
+    expect(await refusal(rt.growDisk("localaaa", 80))).toBe("unknown_current");
+    expect(sets()).toHaveLength(0);
+    expect(stops()).toHaveLength(0);
+  });
+  it("refuses when the host lacks free space for the growth plus the reserve, and when it is unknown", async () => {
+    const need = 40 * GIB_ + DISK_GROW_HOST_RESERVE_BYTES;
+    const short = growHarness(40, need - 1);
+    expect(await refusal(short.rt.growDisk("localaaa", 80))).toBe("host_space");
+    expect(short.sets()).toHaveLength(0);
+    expect(short.stops()).toHaveLength(0);
+    const exact = growHarness(40, need);
+    expect((await exact.rt.growDisk("localaaa", 80)).newGiB).toBe(80);
+    const unknown = growHarness(40, null);
+    expect(await refusal(unknown.rt.growDisk("localaaa", 80))).toBe("host_space_unknown");
+    expect(unknown.stops()).toHaveLength(0);
+  });
+  it("a failing `machine set` surfaces set_failed (the machine is already stopped, not removed)", async () => {
+    const { rt, calls, stops } = growHarness(40, 500 * GIB_, 125);
+    expect(await refusal(rt.growDisk("localaaa", 80))).toBe("set_failed");
+    expect(stops()).toHaveLength(1);
+    expect(calls.some((c) => c.args.join(" ").match(/machine (rm|reset)/))).toBe(false);
+  });
+  it("fails verify when the machine does not read the new size afterwards", async () => {
+    const { rt } = storageHarness((args) => {
+      const j = args.join(" ");
+      if (j.includes("machine inspect")) return ok(inspect(40));
+      if (j.includes("machine list")) return ok("aw-localaaa true\n");
+      return undefined;
+    }, {}, 500 * GIB_);
+    expect(await refusal(rt.growDisk("localaaa", 80))).toBe("verify_failed");
+  });
+  it("is unsupported on a distro-layout (Windows) platform", async () => {
+    const { windowsPlatform } = await import("../src/main/enginePlatform");
+    const rt = new LocalRuntime({ ...cfg, platform: windowsPlatform }, { run: async () => ok(inspect(40)), hostFreeBytes: () => 500 * GIB_ });
+    expect(await refusal(rt.growDisk("localaaa", 80))).toBe("unsupported");
+  });
+});

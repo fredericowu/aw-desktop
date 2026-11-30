@@ -226,6 +226,27 @@ podman machine ssh aw-<id> df -h /var                # the filesystem grows on b
 Data is kept: only the virtual disk's ceiling changes. The host volume must
 have room for what the VM actually uses, not for the full size.
 
+### Grow the disk from the app
+
+Settings > About has a Grow disk control (macOS). It calls the local bridge, which
+`LocalRuntime.growDisk` (`src/main/localRuntime.ts`) and `DiskGrower`
+(`src/main/diskGrow.ts`) serve:
+
+- `GET /desktop/v1/engine/disk` returns `{current_gib, host_free_bytes, options_gib, max_gib, status}`.
+  `options_gib` holds only sizes above the current disk that the host can hold.
+  `status.state` is `idle`, `running` (with `phase`: `stopping`, `starting`), `done` or `failed` (with `message`).
+- `POST /desktop/v1/engine/disk` with `{"disk_gib": 120, "confirm": true}` (loopback Origin and JSON type,
+  like `/engine/reclaim`). It answers `202` and works in the background; `400` with a reason when the size is refused;
+  `409` when another operation (start, upgrade, remove, reclaim, another grow) holds the setup slot.
+
+The grow only ever grows. It is refused, before anything is stopped, when the size is not larger than the current
+one (a disk cannot shrink), is above 2048 GiB, the current size cannot be read, or the host volume has less free
+space than the growth plus a 10 GiB reserve (`DISK_GROW_HOST_RESERVE_BYTES`). Then it stops the workspace containers and the
+machine, runs `podman machine set --disk-size N aw-<id>`, re-reads the size to confirm, and starts the workspace
+again, also after a failure. CoreOS extends the filesystem on that boot, so no data is rewritten. The workspace page
+is down for roughly 1 to 3 minutes; the bridge keeps answering, so the page can show progress. Windows is refused
+(`unsupported`): WSL2 has no per-workspace disk size.
+
 ## Out of scope (Phase 1)
 
 Linux builds, usage metering/billing (a separate Target, graduates

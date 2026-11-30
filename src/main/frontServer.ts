@@ -24,6 +24,34 @@ export interface DesktopBridge {
   enginePreflight?(): Promise<unknown>;
   /** User-initiated Free up space. Same guards as the upgrade hook (origin + JSON); the bridge does the work. */
   reclaimSpace?(): Promise<{ status: number; body: Record<string, unknown> }>;
+  /** Grow-disk picker data and the status of a running or finished grow. Absent = the route is a 404. */
+  diskInfo?(): Promise<unknown>;
+  /** Start a disk grow to `gib` (the caller already checked origin, JSON and `confirm: true`). */
+  growDisk?(gib: number): Promise<{ status: number; body: Record<string, unknown> }>;
+}
+
+const MAX_BODY_BYTES = 4096;
+
+/** Read a small JSON object body; null when too large, not JSON or not an object. */
+function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown> | null> {
+  return new Promise((resolve) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size <= MAX_BODY_BYTES) chunks.push(c); // an oversized body is drained, then refused
+    });
+    req.on("end", () => {
+      if (size > MAX_BODY_BYTES) return resolve(null);
+      try {
+        const v = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+        resolve(v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+      } catch {
+        resolve(null);
+      }
+    });
+    req.on("error", () => resolve(null));
+  });
 }
 
 export interface FrontServerOptions {
@@ -192,6 +220,20 @@ export function createFrontServer(opts: FrontServerOptions): FrontServer {
         if (!(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) return sendJson(res, 415, { error: "json_required" });
         req.resume();
         const r = await bridge.reclaimSpace();
+        return sendJson(res, r.status, r.body);
+      }
+      if (pathname === "/desktop/v1/engine/disk" && bridge.diskInfo && bridge.growDisk) {
+        if (req.method === "GET") return sendJson(res, 200, await bridge.diskInfo());
+        if (req.method !== "POST") return sendJson(res, 405, { error: "method_not_allowed" });
+        const origin = req.headers.origin;
+        if (typeof origin !== "string" || !origins.has(origin.toLowerCase())) return sendJson(res, 403, { error: "forbidden_origin" });
+        if (!(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) return sendJson(res, 415, { error: "json_required" });
+        const body = await readJsonBody(req);
+        if (!body) return sendJson(res, 400, { error: "bad_request", message: "Expected a small JSON object." });
+        if (body.confirm !== true) return sendJson(res, 400, { error: "confirm_required", message: "Confirm that the workspace may restart." });
+        const gib = body.disk_gib;
+        if (typeof gib !== "number" || !Number.isInteger(gib)) return sendJson(res, 400, { error: "invalid_size", message: "disk_gib must be a whole number of GiB." });
+        const r = await bridge.growDisk(gib);
         return sendJson(res, r.status, r.body);
       }
       sendJson(res, 404, { error: "not_found" });
