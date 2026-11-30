@@ -33,6 +33,8 @@ https.createServer({ cert: readFileSync(cert), key: readFileSync(key) }, (req, r
     }
     if (p === "/api/identity/google/exchange") return j(res, 200, { token: "mock-token", user });
     if (p === "/api/identity/me") return j(res, 200, user);
+    // Local workspaces pin this into the core container (AW_AUTH_PUBLIC_KEY); only the PEM framing is checked client-side.
+    if (p === "/api/identity/public-key") { res.writeHead(200, { "content-type": "text/plain" }); return res.end("-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEmockmockmockmockmockmockmockmockmockmockmockmockmockmockmockmockmockmockmockmockmockmock==\n-----END PUBLIC KEY-----\n"); }
     if (p === "/api/identity/refresh") return j(res, 200, { token: "mock-token", user });
     if (p === "/api/identity/logout") { if (ctl.logoutHang) return; return j(res, 200, {}); }
     if (p === "/api/workspaces" && req.method === "GET")

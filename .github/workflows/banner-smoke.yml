@@ -1,0 +1,79 @@
+name: Banner Smoke
+
+# Low-storage banner smoke (card 4285bf3b). Downloads a PUBLISHED arm64 release (default v0.1.23), checks its SHA-256 against the
+# digest GitHub recorded, launches it on a disposable GitHub-hosted macos-15 runner with a seeded registry, a fully fake podman and
+# a mock core, and asserts: the banner does not overlap the AW menu, a real click opens the menu while the banner is shown, and
+# Dismiss removes the banner. Nothing is built, signed, published or run against a real engine, and nothing touches an owner machine.
+# Deliberately NOT a required check: it downloads a release asset, so a GitHub outage would red it.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to smoke (must be a macOS arm64 build)"
+        type: string
+        default: v0.1.23
+  pull_request:
+    paths:
+      - .github/workflows/banner-smoke.yml
+      - e2e/bannerSmoke/**
+      - e2e/mock-backend.mjs
+      - test/bannerSmoke.test.ts
+
+permissions:
+  contents: read
+
+concurrency:
+  group: banner-smoke-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: smoke (macos-15, ${{ inputs.tag || 'v0.1.23' }})
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.tag || 'v0.1.23' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download the published arm64 zip and verify its digest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/app"
+          asset="AW-Desktop-${TAG#v}-arm64-mac.zip"
+          want="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq ".assets[] | select(.name==\"$asset\") | .digest")"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p "$asset" -D "$RUNNER_TEMP/dl"
+          got="sha256:$(shasum -a 256 "$RUNNER_TEMP/dl/$asset" | cut -d' ' -f1)"
+          echo "asset=$asset want=$want got=$got"
+          test -n "$want" && test "$want" = "$got"
+          # ditto keeps the framework symlinks and the code signature intact (unzip does not).
+          ditto -x -k "$RUNNER_TEMP/dl/$asset" "$RUNNER_TEMP/app"
+          codesign --verify --deep --strict "$RUNNER_TEMP/app/AW Desktop.app" && echo "codesign ok"
+
+      - name: Self-signed certificate for the mock backend
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=127.0.0.1.nip.io" \
+            -addext "subjectAltName=DNS:*.127.0.0.1.nip.io,DNS:127.0.0.1.nip.io" \
+            -keyout "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/cert.pem"
+
+      - name: Banner smoke
+        run: |
+          node e2e/bannerSmoke/run.mjs --app "$RUNNER_TEMP/app/AW Desktop.app" \
+            --cert "$RUNNER_TEMP/cert.pem" --key "$RUNNER_TEMP/key.pem" \
+            --out "$RUNNER_TEMP/banner-smoke-out" --expect-tag "$TAG"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: banner-smoke-${{ env.TAG }}
+          path: ${{ runner.temp }}/banner-smoke-out
+          if-no-files-found: warn
