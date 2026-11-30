@@ -114,6 +114,9 @@ function routeAfterAuth(user: AwUser): void {
   setState({ stage: "picker", user, error: null });
 }
 
+/** Workspace opens currently awaiting the cookie write / shell creation (Dock activate must not reset the loading screen). */
+let pendingOpens = 0;
+
 async function openWorkspace(slug: string, isCurrent: () => boolean = () => true): Promise<boolean> {
   if (!currentToken) {
     teardownToLogin("session_lost");
@@ -123,31 +126,36 @@ async function openWorkspace(slug: string, isCurrent: () => boolean = () => true
   const localWs = local.registry.get(slug);
   if (localWs && localWs.sub !== currentSub()) return false;
   setState({ stage: "loading-workspace", error: null, openError: null });
-  return guardedOpen(
-    slug,
-    () =>
-      openIfCurrent(
-        isCurrent,
-        () => (localWs ? injectLocalIdentityCookie(token, localWs.uiPort) : injectIdentityCookie(token)),
-        () => {
-          liveAuthWindow()?.hide();
-          shellLocalPort = localWs ? localWs.uiPort : null;
-          shellWindow = localWs
-            ? createShellWindow(`http://127.0.0.1:${localWs.uiPort}/`, `http://127.0.0.1:${localWs.uiPort}`)
-            : createShellWindow(workspaceUrl(slug));
-          watchForSessionExpiry(shellWindow);
-          attachRecoveryBanner(shellWindow, localWs ? localWs.id : null);
-        },
-        // Signed out while the cookie was being written: don't leave it behind.
-        () => (localWs ? clearLocalCookies() : void clearIdentityCookie().catch(() => undefined)),
-      ),
-    // A cookie/window failure must not strand the picker on "Opening your workspace...".
-    (openError) => {
-      if (!isCurrent() || !currentToken) return;
-      liveAuthWindow()?.show();
-      setState({ stage: "picker", openError });
-    },
-  );
+  pendingOpens++;
+  try {
+    return await guardedOpen(
+      slug,
+      () =>
+        openIfCurrent(
+          isCurrent,
+          () => (localWs ? injectLocalIdentityCookie(token, localWs.uiPort) : injectIdentityCookie(token)),
+          () => {
+            liveAuthWindow()?.hide();
+            shellLocalPort = localWs ? localWs.uiPort : null;
+            shellWindow = localWs
+              ? createShellWindow(`http://127.0.0.1:${localWs.uiPort}/`, `http://127.0.0.1:${localWs.uiPort}`)
+              : createShellWindow(workspaceUrl(slug));
+            watchForSessionExpiry(shellWindow);
+            attachRecoveryBanner(shellWindow, localWs ? localWs.id : null);
+          },
+          // Signed out while the cookie was being written: don't leave it behind.
+          () => (localWs ? clearLocalCookies() : void clearIdentityCookie().catch(() => undefined)),
+        ),
+      // A cookie/window failure must not strand the picker on "Opening your workspace...".
+      (openError) => {
+        if (!isCurrent() || !currentToken) return;
+        liveAuthWindow()?.show();
+        setState({ stage: "picker", openError });
+      },
+    );
+  } finally {
+    pendingOpens--;
+  }
 }
 
 /** The SPA drops to unauthenticated and navigates to its own console login
@@ -841,7 +849,7 @@ app.on("window-all-closed", () => {
 app.on("activate", () => {
   const shell = shellWindow && !shellWindow.isDestroyed() ? shellWindow : null;
   const auth = liveAuthWindow();
-  const action = decideActivate({ shellAlive: !!shell, authAlive: !!auth, stage: state.stage });
+  const action = decideActivate({ shellAlive: !!shell, authAlive: !!auth, stage: state.stage, openPending: pendingOpens > 0 });
   if (action === "bootstrap") {
     void bootstrap();
     return;

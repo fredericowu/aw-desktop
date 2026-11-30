@@ -9,6 +9,9 @@ describe("decideActivate", () => {
   it("reveals the hidden picker as the picker after the shell was closed", () => {
     expect(decideActivate({ shellAlive: false, authAlive: true, stage: "loading-workspace" })).toBe("show-auth-as-picker");
   });
+  it("keeps the loading screen while a workspace open is pending", () => {
+    expect(decideActivate({ shellAlive: false, authAlive: true, stage: "loading-workspace", openPending: true })).toBe("show-auth");
+  });
   it("just shows the auth window when it is already in another stage", () => {
     for (const stage of ["picker", "login", "splash"]) {
       expect(decideActivate({ shellAlive: false, authAlive: true, stage })).toBe("show-auth");

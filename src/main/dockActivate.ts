@@ -7,9 +7,12 @@ export function decideActivate(opts: {
   shellAlive: boolean;
   authAlive: boolean;
   stage: string;
+  /** A workspace open is in flight; keep the loading screen rather than resetting to the picker. */
+  openPending?: boolean;
 }): ActivateAction {
   if (opts.shellAlive) return "show-shell";
   if (opts.authAlive) {
+    if (opts.openPending) return "show-auth";
     // A hidden picker is left in "loading-workspace"; reveal it as the picker, not a stuck spinner.
     return opts.stage === "loading-workspace" ? "show-auth-as-picker" : "show-auth";
   }
