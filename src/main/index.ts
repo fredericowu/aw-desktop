@@ -533,6 +533,9 @@ function registerIpcHandlers(): void {
   ipcMain.on("aw:banner-free-space", (e) => {
     if (bannerContentsId !== null && bannerContentsId === e.sender.id) void recoveryBanner?.freeSpace();
   });
+  ipcMain.on("aw:banner-dismiss", (e) => {
+    if (bannerContentsId !== null && bannerContentsId === e.sender.id) recoveryBanner?.dismissLowSpace();
+  });
   ipcMain.on("aw:banner-retry", (e) => {
     // Only the banner view itself may trigger it, never the hosted workspace page.
     if (bannerContentsId !== null && bannerContentsId === e.sender.id) void recoveryBanner?.retry();
