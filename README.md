@@ -240,7 +240,7 @@ Settings > About has a Grow disk control (macOS). It calls the local bridge, whi
   `409` when another operation (start, upgrade, remove, reclaim, another grow) holds the setup slot.
 
 The grow only ever grows. It is refused, before anything is stopped, when the size is not larger than the current
-one (a disk cannot shrink), is above 2048 GiB, the current size cannot be read, or the host volume has less free
+one (a disk cannot shrink; "current" is the larger of the saved setting and the real size of the machine's `.raw` image, so a half-done resize can never be cut back), is above 2048 GiB, the current size cannot be read, or the host volume has less free
 space than the growth plus a 10 GiB reserve (`DISK_GROW_HOST_RESERVE_BYTES`). Then it stops the workspace containers and the
 machine, runs `podman machine set --disk-size N aw-<id>`, re-reads the size to confirm, and starts the workspace
 again, also after a failure. CoreOS extends the filesystem on that boot, so no data is rewritten. The workspace page

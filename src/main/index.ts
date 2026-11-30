@@ -14,7 +14,7 @@ import { preflight } from "./preflight";
 import { classifyError, looksLikeEngineText, type ClassifiedError } from "./errorClassifier";
 import { appendDiagnostic, readDiagnosticTail } from "./diagnostics";
 import { platformFor } from "./enginePlatform";
-import { DISK_GROW_HOST_RESERVE_BYTES, PodmanCommandError, UpgradeFailedError, WORKSPACE_IMAGE, parseMachineDiskGiB, pinnedImage, upgradeAvailable } from "./localRuntime";
+import { DISK_GROW_HOST_RESERVE_BYTES, PodmanCommandError, UpgradeFailedError, WORKSPACE_IMAGE, pinnedImage, upgradeAvailable } from "./localRuntime";
 import { DiskGrower } from "./diskGrow";
 import { WINDOWS_VM, hostFacts, vmFactsFromInspect, type VmFacts } from "./aboutFacts";
 import { readFileSync } from "node:fs";
@@ -434,12 +434,13 @@ async function reclaimSpace(id: string): Promise<{ status: number; body: Record<
 const diskGrower = new DiskGrower(
   {
     plan: (id, gib) => local.runtime.planDiskGrow(id, gib),
+    track: (work) => local.trackOperation(work),
     grow: (id, gib) => local.runtime.growDisk(id, gib),
     restart: async (id) => (await local.retry(id, async () => cachedIdentityPublicKey() ?? (await identityPublicKey()))) && !!local.registry.get(id),
     read: async (id) => {
       let currentGiB: number | null = null;
       try {
-        currentGiB = parseMachineDiskGiB(await local.runtime.machineInspect(id));
+        currentGiB = await local.runtime.currentDiskGiB(id);
       } catch {
         currentGiB = null;
       }
@@ -506,7 +507,7 @@ function desktopBridge(id: string) {
       return enginePreflight.run(id, engineProbe(id));
     },
     reclaimSpace: () => reclaimSpace(id),
-    diskInfo: async () => ({ ...(await diskGrower.options(id)), status: diskGrower.current() }),
+    diskInfo: async () => ({ ...(await diskGrower.options(id)), status: diskGrower.current(id) }),
     growDisk: (gib: number) => growDisk(id, gib),
     requestUpgrade(): { status: number; body: Record<string, unknown> } {
       const ws = local.registry.get(id);

@@ -342,6 +342,15 @@ export class LocalWorkspaces {
     this.registry.remove(id);
   }
 
+  /** Registers `work` as the in-flight runtime operation so quit (stopAll) waits for all of it. */
+  trackOperation<T>(work: () => Promise<T>): Promise<T> {
+    const p = work();
+    this.recovering = p;
+    return p.finally(() => {
+      if (this.recovering === p) this.recovering = null;
+    });
+  }
+
   /** Stop every running workspace (app quit). Best effort per workspace so one failure does not strand the rest. */
   async stopAll(): Promise<void> {
     this.shuttingDown = true;

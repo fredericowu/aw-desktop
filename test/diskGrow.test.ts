@@ -8,6 +8,7 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 
 function make(over: Partial<DiskGrowDeps> = {}, state: { busy?: boolean } = {}) {
   const log: string[] = [];
+  const tracked: Promise<unknown>[] = [];
   let held = false;
   const deps: DiskGrowDeps = {
     plan: async (_id, gib) => {
@@ -32,9 +33,14 @@ function make(over: Partial<DiskGrowDeps> = {}, state: { busy?: boolean } = {}) 
       held = false;
       log.push("release");
     },
+    track: (work) => {
+      const p = work();
+      tracked.push(p);
+      return p;
+    },
     ...over,
   };
-  return { g: new DiskGrower(deps, RESERVE), log, isHeld: () => held };
+  return { g: new DiskGrower(deps, RESERVE), log, isHeld: () => held, tracked };
 }
 
 describe("DiskGrower", () => {
@@ -45,7 +51,7 @@ describe("DiskGrower", () => {
     expect(isHeld()).toBe(true); // held through the background run
     await settle();
     expect(log).toEqual(["plan 80", "grow 80", "restart", "release"]);
-    expect(g.current()).toMatchObject({ state: "done", target_gib: 80, previous_gib: 40 });
+    expect(g.current("a")).toMatchObject({ state: "done", target_gib: 80, previous_gib: 40 });
     expect(isHeld()).toBe(false);
   });
   it("409 busy when another operation holds the slot, and nothing is planned or stopped", async () => {
@@ -54,7 +60,7 @@ describe("DiskGrower", () => {
     expect(r.status).toBe(409);
     expect(r.body.error).toBe("busy");
     expect(log).toEqual([]);
-    expect(g.current().state).toBe("idle");
+    expect(g.current("a").state).toBe("idle");
   });
   it("a second grow while one runs is refused 409", async () => {
     let finish: () => void = () => undefined;
@@ -63,7 +69,7 @@ describe("DiskGrower", () => {
     expect((await g.start("a", 120)).status).toBe(409);
     finish();
     await settle();
-    expect(g.current().state).toBe("done");
+    expect(g.current("a").state).toBe("done");
   });
   it("a refused plan is 400 with the reason, stops nothing, and releases the slot", async () => {
     const { g, log, isHeld } = make({ plan: async () => { throw new GrowDiskError("not_larger", "already 40"); } });
@@ -72,35 +78,60 @@ describe("DiskGrower", () => {
     expect(r.body).toMatchObject({ ok: false, error: "not_larger", message: "already 40" });
     expect(log).toEqual(["release"]);
     expect(isHeld()).toBe(false);
-    expect(g.current().state).toBe("idle");
+    expect(g.current("a").state).toBe("idle");
   });
   it("a failed grow still restarts the workspace, reports failed with the message, and releases", async () => {
     const { g, log } = make({ grow: async () => { throw new GrowDiskError("set_failed", "could not resize"); } });
     await g.start("a", 80);
     await settle();
     expect(log).toEqual(["plan 80", "restart", "release"]);
-    expect(g.current()).toMatchObject({ state: "failed", code: "set_failed", message: "could not resize" });
+    expect(g.current("a")).toMatchObject({ state: "failed", code: "set_failed", message: "could not resize" });
   });
   it("a failed grow whose restart also fails says to use Retry", async () => {
     const { g } = make({ grow: async () => { throw new GrowDiskError("set_failed", "x"); }, restart: async () => { throw new Error("no"); } });
     await g.start("a", 80);
     await settle();
-    expect(g.current().state).toBe("failed");
-    expect(g.current().message).toContain("Retry");
+    expect(g.current("a").state).toBe("failed");
+    expect(g.current("a").message).toContain("Retry");
   });
   it("a successful grow whose restart fails is failed with restart_failed, not done", async () => {
     const { g, isHeld } = make({ restart: async () => false });
     await g.start("a", 80);
     await settle();
-    expect(g.current()).toMatchObject({ state: "failed", code: "restart_failed" });
+    expect(g.current("a")).toMatchObject({ state: "failed", code: "restart_failed" });
     expect(isHeld()).toBe(false);
   });
   it("an unexpected error text is never leaked to the user", async () => {
     const { g } = make({ grow: async () => { throw new Error("/Users/secret/path exploded"); } });
     await g.start("a", 80);
     await settle();
-    expect(g.current().message).not.toContain("secret");
-    expect(g.current().code).toBe("grow_failed");
+    expect(g.current("a").message).not.toContain("secret");
+    expect(g.current("a").code).toBe("grow_failed");
+  });
+  it("the whole run is registered with the lifecycle so quit waits for it: pending while the resize is, settled only after release", async () => {
+    let finish: () => void = () => undefined;
+    const { g, tracked, log } = make({ grow: () => new Promise((res) => { finish = () => res({ previousGiB: 40, newGiB: 80 }); }) });
+    await g.start("a", 80);
+    expect(tracked).toHaveLength(1);
+    let settled = false;
+    void tracked[0]!.then(() => { settled = true; });
+    await settle();
+    expect(settled).toBe(false); // what stopAll would be awaiting
+    finish();
+    await tracked[0];
+    expect(log.at(-1)).toBe("release");
+    expect(g.current("a").state).toBe("done");
+  });
+  it("status belongs to the workspace that asked: another workspace reads idle during and after", async () => {
+    let finish: () => void = () => undefined;
+    const { g } = make({ grow: () => new Promise((res) => { finish = () => res({ previousGiB: 40, newGiB: 80 }); }) });
+    await g.start("a", 80);
+    expect(g.current("a").state).toBe("running");
+    expect(g.current("b")).toEqual({ state: "idle" });
+    finish();
+    await settle();
+    expect(g.current("a").state).toBe("done");
+    expect(g.current("b")).toEqual({ state: "idle" });
   });
   it("options: only sizes above current that the host can hold with the reserve", async () => {
     // 40 now, 100 GiB free: 80 needs 40+10=50 ok, 120 needs 80+10=90 ok, 160 needs 120+10=130 no.

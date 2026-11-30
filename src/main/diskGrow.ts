@@ -34,18 +34,19 @@ export interface DiskGrowDeps {
   /** Claim and release the app-wide setup slot; claim false = another operation runs. */
   claim(): boolean;
   release(): void;
-  /** Called after the status changes, e.g. to refresh the recovery banner. */
-  onChange?(): void;
+  /** Registers the whole background run as the in-flight runtime operation, so app quit waits for it (and never stops the VM under it). */
+  track<T>(work: () => Promise<T>): Promise<T>;
 }
 
 const msg = (e: unknown): string => (e instanceof GrowDiskError ? e.message : "The disk could not be grown. The workspace will be started again.");
 
 export class DiskGrower {
-  private status: DiskGrowStatus = { state: "idle" };
+  /** Per workspace: the setup slot is app-wide, but a status and its message belong to the workspace that asked. */
+  private readonly statuses = new Map<string, DiskGrowStatus>();
   constructor(private readonly deps: DiskGrowDeps, private readonly reserveBytes: number) {}
 
-  current(): DiskGrowStatus {
-    return this.status;
+  current(id: string): DiskGrowStatus {
+    return this.statuses.get(id) ?? { state: "idle" };
   }
 
   async options(id: string): Promise<DiskGrowOptions> {
@@ -66,9 +67,9 @@ export class DiskGrower {
     let handedOff = false;
     try {
       const plan = await this.deps.plan(id, gib);
-      this.set({ state: "running", phase: "checking", target_gib: gib, previous_gib: plan.currentGiB });
+      this.set(id, { state: "running", phase: "checking", target_gib: gib, previous_gib: plan.currentGiB });
       handedOff = true;
-      void this.run(id, gib, plan.currentGiB);
+      void this.deps.track(() => this.run(id, gib, plan.currentGiB)).catch(() => undefined);
       return { status: 202, body: { ok: true, target_gib: gib, previous_gib: plan.currentGiB } };
     } catch (err) {
       const code = err instanceof GrowDiskError ? err.code : "check_failed";
@@ -78,22 +79,21 @@ export class DiskGrower {
     }
   }
 
-  private set(s: DiskGrowStatus): void {
-    this.status = s;
-    this.deps.onChange?.();
+  private set(id: string, s: DiskGrowStatus): void {
+    this.statuses.set(id, s);
   }
 
   private async run(id: string, gib: number, previous: number): Promise<void> {
     let failure: unknown = null;
     try {
-      this.set({ state: "running", phase: "stopping", target_gib: gib, previous_gib: previous });
+      this.set(id, { state: "running", phase: "stopping", target_gib: gib, previous_gib: previous });
       await this.deps.grow(id, gib);
     } catch (err) {
       failure = err;
     }
     let restarted = false;
     try {
-      this.set({ state: "running", phase: "starting", target_gib: gib, previous_gib: previous });
+      this.set(id, { state: "running", phase: "starting", target_gib: gib, previous_gib: previous });
       restarted = await this.deps.restart(id);
     } catch {
       restarted = false;
@@ -102,11 +102,11 @@ export class DiskGrower {
       if (failure) {
         const code = failure instanceof GrowDiskError ? failure.code : "grow_failed";
         const tail = restarted ? "" : " The workspace did not start again: use Retry in the banner.";
-        this.set({ state: "failed", target_gib: gib, previous_gib: previous, code, message: msg(failure) + tail });
+        this.set(id, { state: "failed", target_gib: gib, previous_gib: previous, code, message: msg(failure) + tail });
       } else if (!restarted) {
-        this.set({ state: "failed", target_gib: gib, previous_gib: previous, code: "restart_failed", message: `The disk is now ${gib} GiB, but the workspace did not start again. Use Retry in the banner.` });
+        this.set(id, { state: "failed", target_gib: gib, previous_gib: previous, code: "restart_failed", message: `The disk is now ${gib} GiB, but the workspace did not start again. Use Retry in the banner.` });
       } else {
-        this.set({ state: "done", target_gib: gib, previous_gib: previous, message: `The disk is now ${gib} GiB.` });
+        this.set(id, { state: "done", target_gib: gib, previous_gib: previous, message: `The disk is now ${gib} GiB.` });
       }
     } finally {
       this.deps.release();
