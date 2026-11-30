@@ -68,6 +68,9 @@ export class RecoveryBanner {
   private freeing = false;
   /** The owner closed the low-storage notice. Stays closed until storage recovers or the window changes; supervisor states ignore it. */
   private lowDismissed = false;
+  /** Storage looks are numbered in the order they START; a result older than one already applied is stale and dropped. */
+  private lookSeq = 0;
+  private appliedSeq = 0;
 
   constructor(private readonly deps: BannerDeps) {}
 
@@ -108,13 +111,15 @@ export class RecoveryBanner {
     if (!id || this.freeing || !this.deps.lowSpace) return;
     const status = this.deps.statusOf(id);
     if (status === "starting" || status === "needs_attention") return;
+    const seq = ++this.lookSeq;
     let low: boolean;
     try {
       low = await this.deps.lowSpace(id);
     } catch {
       return;
     }
-    if (this.openId !== id) return;
+    if (this.openId !== id || seq < this.appliedSeq) return;
+    this.appliedSeq = seq;
     this.spaceLow = low;
     if (!low) {
       this.reclaimOutcome = "none";
@@ -143,6 +148,7 @@ export class RecoveryBanner {
     } catch {
       started = false;
     }
+    const seq = ++this.lookSeq;
     // Look again BEFORE leaving the working state, so the banner goes straight to hidden (or back to the button) without a flash.
     let low = true; // a failed look keeps the action available
     try {
@@ -152,8 +158,11 @@ export class RecoveryBanner {
     }
     this.freeing = false;
     if (this.openId !== id) return;
-    this.spaceLow = low;
-    this.reclaimOutcome = !low ? "none" : started ? "still_low" : "failed";
+    if (seq >= this.appliedSeq) {
+      this.appliedSeq = seq;
+      this.spaceLow = low;
+    }
+    this.reclaimOutcome = !this.spaceLow ? "none" : started ? "still_low" : "failed";
     this.set(this.compute(id));
   }
 

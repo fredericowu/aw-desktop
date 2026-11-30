@@ -173,6 +173,27 @@ describe("low-space banner (card 4265bf3b)", () => {
     w.b.dismissLowSpace();
     expect(w.b.state()).toMatchObject({ kind: "low_space", working: true });
   });
+  it("an older storage look that resolves late cannot clear a dismissal", async () => {
+    const pending: Array<(v: boolean) => void> = [];
+    const b = new RecoveryBanner({
+      view: { render: () => {} },
+      statusOf: () => "running",
+      retry: async () => true,
+      lowSpace: () => new Promise<boolean>((r) => void pending.push(r)),
+    });
+    b.setOpen("w"); // look 1 (stays pending)
+    const older = b.checkSpace(); // look 2
+    const newer = b.checkSpace(); // look 3
+    pending[2](true); // newest look: still low
+    await newer;
+    b.dismissLowSpace();
+    expect(b.state().kind).toBe("hidden");
+    pending[1](false); // an older look resolves AFTER: healthy, but stale
+    await older;
+    pending[0](true);
+    await tick();
+    expect(b.state().kind).toBe("hidden"); // dismissal survives; no reopen
+  });
   it("a new window starts undismissed", async () => {
     const { b } = mkSpace();
     b.setOpen("w");
