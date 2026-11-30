@@ -13,10 +13,6 @@ export const GIB = 1024 ** 3;
 export const FAKE_SIZE_BYTES = 40 * GIB;
 export const FAKE_AVAIL_BYTES = Math.round(2.7 * GIB);
 
-/** podman verbs the fake must never see (any of them means the start path tried to build or change an engine). */
-export const MUTATING = ["run", "pull", "create", "cp", "rm", "restart", "start", "network create"];
-/** `stop` and `machine stop` are expected exactly once per resource at launch cleanup, and are inert here. */
-export const EXPECTED_INERT = ["stop", "machine stop"];
 
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
@@ -82,7 +78,10 @@ export function prepareFakeEngine({ engineDir, workDir, registryFile, machine })
   return { podman, calls: join(workDir, "calls.log") };
 }
 
-/** Classify the logged calls (each line is the raw argv). `bad` = any mutating verb, `inert` = the expected stop calls. */
+/** Every verb the fake implements. Anything else a runtime change starts calling is NOT silently accepted. */
+const ALLOWED = new Set(["machine list", "machine inspect", "machine stop", "machine ssh", "container exists", "network exists", "image exists", "system df", "inspect", "exec", "info", "stop"]);
+
+/** Classify the logged calls (each line is the raw argv). `inert` = the expected launch-cleanup stops, `bad` = everything not on the allowlist. */
 export function classifyCalls(lines) {
   const bad = [];
   const inert = [];
@@ -91,8 +90,7 @@ export function classifyCalls(lines) {
     const a = argv[0] === "--connection" ? argv.slice(2) : argv;
     const verb2 = `${a[0] ?? ""} ${a[1] ?? ""}`.trim();
     if (a[0] === "stop" || verb2 === "machine stop") inert.push(raw);
-    else if (a[0] === "machine" && ["init", "start", "rm"].includes(a[1])) bad.push(raw);
-    else if (["run", "pull", "create", "cp", "rm", "restart", "start"].includes(a[0]) || verb2 === "network create") bad.push(raw);
+    else if (!(ALLOWED.has(verb2) || ALLOWED.has(a[0] ?? ""))) bad.push(raw);
   }
   return { bad, inert };
 }

@@ -10,7 +10,7 @@
 //
 //   node e2e/bannerSmoke/run.mjs --app <AW Desktop.app> --cert <pem> --key <pem> --out <dir> [--expect-tag v0.1.23]
 //
-// Exit 0 = verdict PASS or PARTIAL (see verdict.json), 1 = a check failed, 2 = refused to start (isolation not proven).
+// Exit 0 = PASS, 1 = a check failed, 2 = refused to start (isolation not proven), 3 = PARTIAL (something stayed unverified; see verdict.json).
 import { _electron as electron } from "playwright-core";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -178,27 +178,40 @@ try {
         document.addEventListener(t, (e) => window.__evts.push({ t, trusted: e.isTrusted, x: e.clientX, y: e.clientY, onMenu: !!e.target?.closest?.('button[aria-label="Workspace menu"]') }), true);
       }
     });
-    const nat = spawnSync("swift", [join(here, "nativeClick.swift"), String(sx), String(sy)], { encoding: "utf8", timeout: 120_000 });
-    note(`native click at screen (${sx},${sy}): exit=${nat.status} ${nat.stderr?.slice(0, 200) ?? ""}`);
-    const samples = [];
-    for (let i = 0; i < 6; i++) { await sleep(250); samples.push(await menuBtn.first().getAttribute("aria-expanded")); }
+    const bin = join(work, "nativeClick");
+    const built = spawnSync("swiftc", ["-O", join(here, "nativeClick.swift"), "-o", bin], { encoding: "utf8", timeout: 240_000 });
+    if (built.status !== 0) note(`swiftc failed: ${built.stderr?.slice(0, 300)}`);
+    const nat = (mode) => (built.status === 0 ? spawnSync(bin, [mode, String(sx), String(sy)], { encoding: "utf8", timeout: 30_000 }) : { status: 127, stderr: "nativeClick not built" });
+    const expandedNow = () => menuBtn.first().getAttribute("aria-expanded");
+    const settle = async () => { let v = await expandedNow(); for (let i = 0; i < 6; i++) { await sleep(250); const n = await expandedNow(); if (n === v) break; v = n; } return v; };
+    // The bundled UI opens its menu on pointer entry AND toggles it on click, so a click after the pointer arrived can CLOSE it.
+    // Park the pointer on the button first, read the state, then click: the click must change that state (proves it was delivered
+    // and acted on), and a second click, if needed, must leave the menu open.
+    const mv = nat("move");
+    await sleep(1200);
+    const pre = await settle();
+    const c1 = nat("click");
+    await sleep(600);
+    const post1 = await settle();
+    let post2 = null;
+    let c2 = null;
+    if (post1 !== "true") { c2 = nat("click"); await sleep(600); post2 = await settle(); }
+    const finalOpen = post1 === "true" || post2 === "true";
     const evts = await shellPage.evaluate(() => window.__evts);
-    evidence.nativeClick = { screen: [sx, sy], exit: nat.status, expandedSamples: samples, pageEvents: evts.filter((e) => e.t !== "mousemove" || e.onMenu).slice(0, 20) };
-    note(`page saw after the native click: ${JSON.stringify(evidence.nativeClick)}`);
+    const onMenu = (t) => evts.filter((e) => e.t === t && e.trusted && e.onMenu).length;
+    evidence.nativeClick = { screen: [sx, sy], moveExit: mv.status, clickExit: c1.status, secondClickExit: c2?.status ?? null, expanded: { afterPointerParked: pre, afterClick1: post1, afterClick2: post2 }, trustedOnMenu: { mousedown: onMenu("mousedown"), mouseup: onMenu("mouseup"), click: onMenu("click") } };
+    note(`native input: ${JSON.stringify(evidence.nativeClick)}`);
     spawnSync("screencapture", ["-x", join(out, "03-screen-after-native-click.png")]);
-    // Delivered = the page got a TRUSTED mousedown+click on the menu button, i.e. the window server routed the click past the banner.
-    const delivered = evts.some((e) => e.t === "mousedown" && e.trusted && e.onMenu) && evts.some((e) => e.t === "click" && e.trusted && e.onMenu);
-    let expanded = await menuBtn.first().getAttribute("aria-expanded");
-    nativeWorked = nat.status === 0 && delivered;
-    if (delivered) {
-      rec("OS-level click reaches the AW menu while the banner is displayed", true, `trusted mousedown+click on the menu button at (${sx},${sy})`);
-      rec("OS-level click leaves the AW menu open", samples.includes("true") || expanded === "true", `aria-expanded samples=${JSON.stringify(samples)}`);
-    } else {
-      note(`native click NOT delivered to the page (exit ${nat.status}); falling back to a CDP click, which proves the menu works but NOT window-server hit-testing`);
-      await menuBtn.first().click();
+    const delivered = onMenu("mousedown") > 0 && onMenu("click") > 0 && c1.status === 0;
+    nativeWorked = delivered && pre !== post1 && finalOpen;
+    rec("OS-level click reaches the AW menu while the banner is displayed", delivered, `trusted mousedown+click on the menu button at (${sx},${sy}); counts=${JSON.stringify(evidence.nativeClick.trustedOnMenu)}`);
+    rec("OS-level click changes the menu state (not swallowed by the banner)", pre !== post1, `aria-expanded: parked=${pre} -> after click=${post1}`);
+    rec("menu is open after real input", finalOpen, `after click1=${post1} after click2=${post2}`);
+    if (!delivered) {
+      note("native click NOT delivered; a CDP click is recorded for the menu, but it does not prove window-server hit-testing");
+      if ((await expandedNow()) !== "true") await menuBtn.first().click();
       await sleep(500);
-      expanded = await menuBtn.first().getAttribute("aria-expanded");
-      rec("CDP click opens the AW menu while the banner is displayed (OS-level click not delivered)", expanded === "true", `aria-expanded=${expanded}`);
+      rec("CDP click opens the AW menu (OS-level click not delivered)", (await expandedNow()) === "true", `aria-expanded=${await expandedNow()}`);
     }
     await shellPage.screenshot({ path: join(out, "03-shell-menu-open.png") }).catch(() => undefined);
     if ((await menuBtn.first().getAttribute("aria-expanded")) === "true") await menuBtn.first().click().catch(() => undefined); // close it again so the Dismiss step starts clean
@@ -222,7 +235,7 @@ try {
   rec("fake engine saw no mutating podman call", bad.length === 0, `${lines.length} calls, ${inert.length} inert stop calls, bad=${JSON.stringify(bad)}`);
 
   const failed = results.filter((r) => !r.ok);
-  verdict = failed.length > 0 ? "FAIL" : menuRendered && nativeWorked ? "PASS" : menuRendered ? "PARTIAL: menu opens (CDP click), OS-level click unverified" : "PARTIAL: geometry only, menu interaction OPEN";
+  verdict = failed.length > 0 ? "FAIL" : menuRendered && nativeWorked ? "PASS" : menuRendered ? "PARTIAL: OS-level click unverified" : "PARTIAL: geometry only, menu interaction OPEN";
 } catch (e) {
   rec("harness ran to completion", false, String(e?.stack ?? e).slice(0, 600));
   verdict = "FAIL";
@@ -238,4 +251,5 @@ try {
   console.log(`VERDICT: ${verdict}`);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Banner smoke: ${verdict}\n\n${results.map((r) => `- ${r.ok ? "PASS" : "FAIL"} ${r.name} ${r.detail ? "(" + r.detail.slice(0, 200) + ")" : ""}`).join("\n")}\n`);
 }
-process.exit(verdict.startsWith("FAIL") ? 1 : 0);
+// Only a full PASS is green: PARTIAL means something stayed unverified, which a CI job must not report as success.
+process.exit(verdict === "PASS" ? 0 : verdict.startsWith("PARTIAL") ? 3 : 1);

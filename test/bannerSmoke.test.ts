@@ -54,9 +54,9 @@ describe("banner smoke fake engine", () => {
   });
 
   it("flags mutating verbs and tolerates the inert launch-cleanup stops", () => {
-    const { bad, inert } = classifyCalls(["--connection aw-x stop aw-x-redis", "machine stop aw-x", "--connection aw-x run -d --name c img", "machine start aw-x", "--connection aw-x pull img", "--connection aw-x container exists c"]);
+    const { bad, inert } = classifyCalls(["--connection aw-x stop aw-x-redis", "machine stop aw-x", "--connection aw-x run -d --name c img", "machine start aw-x", "--connection aw-x pull img", "--connection aw-x container exists c", "--connection aw-x network rm n", "machine set --disk-size 90 aw-x", "machine list --format {{.Name}}"]);
     expect(inert).toHaveLength(2);
-    expect(bad).toEqual(["--connection aw-x run -d --name c img", "machine start aw-x", "--connection aw-x pull img"]);
+    expect(bad).toEqual(["--connection aw-x run -d --name c img", "machine start aw-x", "--connection aw-x pull img", "--connection aw-x network rm n", "machine set --disk-size 90 aw-x"]);
   });
 
   it("mock core answers health and an authenticated session", () => {
