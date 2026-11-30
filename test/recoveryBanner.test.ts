@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BANNER_COPY, RecoveryBanner, bannerFor, bannerHtml, type BannerState } from "../src/main/recoveryBanner";
+import { BANNER_COPY, RecoveryBanner, bannerBounds, bannerFor, bannerHtml, type BannerState } from "../src/main/recoveryBanner";
 import { ENGINE_PREFLIGHT_COPY } from "../src/shared/errorCopy";
 import type { SupervisedStatus } from "../src/main/supervisorCore";
 
@@ -146,6 +146,48 @@ describe("low-space banner (card 4265bf3b)", () => {
     await tick();
     expect(ok.b.state().kind).toBe("hidden");
   });
+  it("Dismiss closes the low-storage notice; it stays closed on later looks and returns after storage recovers", async () => {
+    const { b, state, renders } = mkSpace();
+    b.setOpen("w");
+    await tick();
+    b.dismissLowSpace();
+    expect(b.state().kind).toBe("hidden");
+    await b.checkSpace();
+    expect(b.state().kind).toBe("hidden"); // still low, still dismissed
+    state.low = false;
+    await b.checkSpace();
+    state.low = true;
+    await b.checkSpace();
+    expect(b.state().kind).toBe("low_space"); // a new dip is news again
+    expect(renders.map((r) => r.kind)).toEqual(["low_space", "hidden", "low_space"]);
+  });
+  it("Dismiss is for the low-storage notice only: not while freeing, not on recovery or attention", async () => {
+    const a = mkSpace({ status: "needs_attention" });
+    a.b.setOpen("w");
+    a.b.dismissLowSpace();
+    expect(a.b.state().kind).toBe("attention");
+    const w = mkSpace({ reclaim: () => new Promise<boolean>(() => {}) });
+    w.b.setOpen("w");
+    await tick();
+    void w.b.freeSpace();
+    w.b.dismissLowSpace();
+    expect(w.b.state()).toMatchObject({ kind: "low_space", working: true });
+  });
+  it("a new window starts undismissed", async () => {
+    const { b } = mkSpace();
+    b.setOpen("w");
+    await tick();
+    b.dismissLowSpace();
+    b.setOpen(null);
+    b.setOpen("w");
+    await tick();
+    expect(b.state().kind).toBe("low_space");
+  });
+  it("the notice has a Dismiss control; the working state and other banners do not", () => {
+    expect(bannerHtml({ kind: "low_space", text: "t", working: false })).toContain("window.awBanner.dismiss()");
+    expect(bannerHtml({ kind: "low_space", text: "t", working: true })).not.toContain("dismiss()");
+    expect(bannerHtml(bannerFor("needs_attention"))).not.toContain("dismiss()");
+  });
   it("a failed look is not 'low': unknown never raises the banner", async () => {
     const { b } = mkSpace({ low: new Error("ssh down") });
     b.setOpen("w");
@@ -212,5 +254,25 @@ describe("low-space banner (card 4265bf3b)", () => {
     const busy = bannerHtml({ kind: "low_space", text: "t", working: true });
     expect(busy).not.toContain("freeSpace()");
     expect(busy).toContain("progressbar");
+  });
+});
+
+describe("bannerBounds (never covers the top menu area)", () => {
+  it("is a bottom-anchored centered card, not a full-width top strip", () => {
+    const b = bannerBounds(1200, 800);
+    expect(b.y).toBeGreaterThan(800 / 2);
+    expect(b.y + b.height).toBeLessThanOrEqual(800);
+    expect(b.width).toBeLessThan(1200);
+    expect(b.x * 2 + b.width).toBe(1200);
+  });
+  it("stays within the window and out of the top half on tiny windows", () => {
+    for (const [w, h] of [[300, 200], [100, 60], [0, 0], [1920, 1080]] as const) {
+      const b = bannerBounds(w, h);
+      expect(b.y).toBeGreaterThanOrEqual(0);
+      expect(b.x).toBeGreaterThanOrEqual(0);
+      expect(b.x + b.width).toBeLessThanOrEqual(w);
+      expect(b.y + b.height).toBeLessThanOrEqual(h);
+      expect(b.height).toBeLessThanOrEqual(h / 2);
+    }
   });
 });

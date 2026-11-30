@@ -1,18 +1,17 @@
 import { WebContentsView, type BrowserWindow } from "electron";
 import { join } from "node:path";
-import { bannerHtml, type BannerState, type BannerView } from "./recoveryBanner";
+import { bannerBounds, bannerHtml, type BannerState, type BannerView } from "./recoveryBanner";
 
-const BANNER_HEIGHT = 40;
-
-/** Non-blocking strip along the top of the workspace window. Hidden = removed, so it never covers the UI. */
+/** Non-blocking card floating at the bottom of the workspace window, clear of the workspace menu. Hidden = removed, so it never covers the UI. */
 export function createBannerView(win: BrowserWindow): BannerView & { dispose(): void; webContentsId(): number } {
   const view = new WebContentsView({
     webPreferences: { preload: join(__dirname, "../preload/banner.js"), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
+  view.setBackgroundColor("#00000000");
   let attached = false;
   const layout = () => {
-    const { width } = win.getContentBounds();
-    view.setBounds({ x: 0, y: 0, width, height: BANNER_HEIGHT });
+    const { width, height } = win.getContentBounds();
+    view.setBounds(bannerBounds(width, height));
   };
   win.on("resize", layout);
   return {

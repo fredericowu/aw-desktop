@@ -74,6 +74,7 @@ export const ENGINE_PREFLIGHT_COPY = {
   } satisfies Record<EnginePreflightAction, string>,
   banner: "This workspace is running low on storage.",
   bannerAction: "Free up space",
+  bannerDismiss: "Dismiss",
   bannerWorking: "Freeing up space...",
   reclaimFailed: "Couldn't free up space. Try again, or copy details for support.",
   reclaimUnverified: "Free up space ran, but the result could not be checked. Try again to see how much storage is left.",

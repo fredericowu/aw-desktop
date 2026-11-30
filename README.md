@@ -196,6 +196,36 @@ unsigned: macOS shows a Gatekeeper "unidentified developer" warning
 ("More info" → "Run anyway" bypasses it). Both are expected and should be
 called out plainly in the Release notes, not hidden.
 
+## Engine disk size (macOS)
+
+Each local workspace runs in its own Podman machine whose disk is a sparse file,
+so the size is a ceiling, not an up-front cost. New macOS workspaces are created
+with `DARWIN_DEFAULT_DISK_GIB` (80 GiB, `src/main/enginePlatform.ts`); machines
+created by v0.1.21 and earlier are 40 GiB and are never resized automatically.
+Windows uses one shared WSL2 VM and ignores the setting. There is no UI or
+environment knob for the creation size yet: change the constant, or pass
+`machine.diskGiB` to the runtime.
+
+The low-storage notice appears when the machine has less than 10 GiB free
+(`ENGINE_MIN_FREE_BYTES`). On a 40 GiB machine the core image, a Kali app
+(about 12.6 GB) and code-server leave about 13 GiB, so it trips quickly.
+
+Grow an existing machine by hand (it can only grow, and must be stopped; quit
+AW Desktop first). `<id>` is the workspace folder under `~/.awd/`, and `podman`
+is the one bundled in the app at `Contents/Resources/engine/bin/podman`:
+
+```bash
+export HOME=~/.awd/<id>/home
+podman machine list                                  # note the name and DISK SIZE
+podman machine stop aw-<id>
+podman machine set --disk-size 80 aw-<id>            # GiB, larger than the current size
+podman machine start aw-<id>
+podman machine ssh aw-<id> df -h /var                # the filesystem grows on boot
+```
+
+Data is kept: only the virtual disk's ceiling changes. The host volume must
+have room for what the VM actually uses, not for the full size.
+
 ## Out of scope (Phase 1)
 
 Linux builds, usage metering/billing (a separate Target, graduates

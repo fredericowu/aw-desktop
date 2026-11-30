@@ -13,6 +13,19 @@ export type BannerState =
 
 export const BANNER_HIDDEN: BannerState = { kind: "hidden" };
 
+/** The banner is a floating card anchored to the BOTTOM of the window (owner report: a full-width top strip covered the
+ * workspace menu and could not be got out of the way). It only ever occupies its own small rectangle. */
+export const BANNER_HEIGHT = 48;
+const BANNER_MAX_WIDTH = 640;
+const BANNER_MARGIN = 12;
+
+/** Pure layout of the banner card inside a window content area. Never taller than the window, never above its middle. */
+export function bannerBounds(width: number, height: number): { x: number; y: number; width: number; height: number } {
+  const w = Math.max(0, Math.min(BANNER_MAX_WIDTH, width - 2 * BANNER_MARGIN));
+  const h = Math.min(BANNER_HEIGHT, Math.max(0, Math.floor(height / 2)));
+  return { x: Math.max(0, Math.floor((width - w) / 2)), y: Math.max(0, height - h - BANNER_MARGIN), width: w, height: h };
+}
+
 export const BANNER_COPY = {
   recovering: SUPERVISOR_COPY.starting,
   attentionTitle: "Needs attention",
@@ -53,6 +66,8 @@ export class RecoveryBanner {
   /** The last Free up space click did not run (busy or failed); the banner says so until space is back. */
   private reclaimOutcome: "none" | "failed" | "still_low" = "none";
   private freeing = false;
+  /** The owner closed the low-storage notice. Stays closed until storage recovers or the window changes; supervisor states ignore it. */
+  private lowDismissed = false;
 
   constructor(private readonly deps: BannerDeps) {}
 
@@ -71,7 +86,7 @@ export class RecoveryBanner {
     const sup = bannerFor(status, retrying);
     if (sup.kind !== "hidden") return sup;
     if (this.freeing) return { kind: "low_space", text: ENGINE_PREFLIGHT_COPY.bannerWorking, working: true };
-    if (!this.spaceLow) return BANNER_HIDDEN;
+    if (!this.spaceLow || this.lowDismissed) return BANNER_HIDDEN;
     return { kind: "low_space", text: this.reclaimOutcome === "failed" ? ENGINE_PREFLIGHT_COPY.reclaimFailed : this.reclaimOutcome === "still_low" ? ENGINE_PREFLIGHT_COPY.bannerStillLow : ENGINE_PREFLIGHT_COPY.banner, working: false };
   }
 
@@ -82,6 +97,7 @@ export class RecoveryBanner {
     this.spaceLow = false;
     this.reclaimOutcome = "none";
     this.freeing = false;
+    this.lowDismissed = false;
     this.set(id ? this.compute(id) : BANNER_HIDDEN);
     if (id) void this.checkSpace();
   }
@@ -100,7 +116,18 @@ export class RecoveryBanner {
     }
     if (this.openId !== id) return;
     this.spaceLow = low;
-    if (!low) this.reclaimOutcome = "none";
+    if (!low) {
+      this.reclaimOutcome = "none";
+      this.lowDismissed = false; // a later dip below the floor is news again
+    }
+    this.set(this.compute(id));
+  }
+
+  /** The close button on the low-storage notice. Only that notice can be closed; Retry and recovery stay put. */
+  dismissLowSpace(): void {
+    const id = this.openId;
+    if (!id || this.current.kind !== "low_space" || this.current.working) return;
+    this.lowDismissed = true;
     this.set(this.compute(id));
   }
 
@@ -165,9 +192,10 @@ export function bannerHtml(state: BannerState): string {
       : state.kind === "low_space" && !state.working
         ? `<button id="f" onclick="window.awBanner.freeSpace()">${esc(ENGINE_PREFLIGHT_COPY.bannerAction)}</button>`
         : "";
+  const dismiss = state.kind === "low_space" && !state.working ? `<button id="x" class="x" aria-label="${esc(ENGINE_PREFLIGHT_COPY.bannerDismiss)}" title="${esc(ENGINE_PREFLIGHT_COPY.bannerDismiss)}" onclick="window.awBanner.dismiss()">&times;</button>` : "";
   const busy = state.kind === "recovering" || (state.kind === "low_space" && state.working);
   const spinner = busy ? `<span class="spin" role="progressbar" aria-label="${esc(state.text)}"></span>` : "";
   const heading = state.kind === "attention" ? `<b>${esc(state.title)}</b> ` : "";
   const bg = state.kind === "attention" ? "#7a2e0e" : state.kind === "low_space" ? "#6b4a00" : "#1f3a5f";
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"><style>html,body{margin:0;height:100%;font:13px -apple-system,system-ui,sans-serif;color:#fff;background:${bg}}body{display:flex;align-items:center;justify-content:center;gap:12px}.spin{width:14px;height:14px;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;border-radius:50%;animation:s 0.9s linear infinite}@keyframes s{to{transform:rotate(360deg)}}b{font-weight:600}button{font:inherit;padding:3px 12px;border-radius:6px;border:1px solid #fff;background:transparent;color:#fff;cursor:pointer}</style></head><body>${spinner}<span role="status">${heading}${esc(state.text)}</span>${button}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"><style>html,body{margin:0;height:100%;font:13px -apple-system,system-ui,sans-serif;color:#fff;background:transparent}body{box-sizing:border-box;display:flex;align-items:center;justify-content:center;gap:12px;padding:0 12px;border-radius:10px;background:${bg};box-shadow:inset 0 0 0 1px rgba(255,255,255,.25)}.x{border:0;padding:0 4px;font-size:18px;line-height:1}.spin{width:14px;height:14px;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;border-radius:50%;animation:s 0.9s linear infinite}@keyframes s{to{transform:rotate(360deg)}}b{font-weight:600}button{font:inherit;padding:3px 12px;border-radius:6px;border:1px solid #fff;background:transparent;color:#fff;cursor:pointer}</style></head><body>${spinner}<span role="status">${heading}${esc(state.text)}</span>${button}${dismiss}</body></html>`;
 }
