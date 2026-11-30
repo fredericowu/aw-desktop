@@ -171,23 +171,37 @@ try {
     const fresh = await shellInfo();
     const sx = Math.round(fresh.content.x + box.x + box.width / 2);
     const sy = Math.round(fresh.content.y + box.y + box.height / 2);
+    // Record what the page itself receives, so "the OS click never arrived" and "it arrived but did not open the menu" are told apart.
+    await shellPage.evaluate(() => {
+      window.__evts = [];
+      for (const t of ["mousemove", "mousedown", "mouseup", "click"]) {
+        document.addEventListener(t, (e) => window.__evts.push({ t, trusted: e.isTrusted, x: e.clientX, y: e.clientY, onMenu: !!e.target?.closest?.('button[aria-label="Workspace menu"]') }), true);
+      }
+    });
     const nat = spawnSync("swift", [join(here, "nativeClick.swift"), String(sx), String(sy)], { encoding: "utf8", timeout: 120_000 });
     note(`native click at screen (${sx},${sy}): exit=${nat.status} ${nat.stderr?.slice(0, 200) ?? ""}`);
-    await sleep(800);
+    const samples = [];
+    for (let i = 0; i < 6; i++) { await sleep(250); samples.push(await menuBtn.first().getAttribute("aria-expanded")); }
+    const evts = await shellPage.evaluate(() => window.__evts);
+    evidence.nativeClick = { screen: [sx, sy], exit: nat.status, expandedSamples: samples, pageEvents: evts.filter((e) => e.t !== "mousemove" || e.onMenu).slice(0, 20) };
+    note(`page saw after the native click: ${JSON.stringify(evidence.nativeClick)}`);
     spawnSync("screencapture", ["-x", join(out, "03-screen-after-native-click.png")]);
+    // Delivered = the page got a TRUSTED mousedown+click on the menu button, i.e. the window server routed the click past the banner.
+    const delivered = evts.some((e) => e.t === "mousedown" && e.trusted && e.onMenu) && evts.some((e) => e.t === "click" && e.trusted && e.onMenu);
     let expanded = await menuBtn.first().getAttribute("aria-expanded");
-    nativeWorked = nat.status === 0 && expanded === "true";
-    if (nativeWorked) {
-      rec("real (OS-level) click opens the AW menu while the banner is displayed", true, `click=(${sx},${sy}) aria-expanded=${expanded}`);
+    nativeWorked = nat.status === 0 && delivered;
+    if (delivered) {
+      rec("OS-level click reaches the AW menu while the banner is displayed", true, `trusted mousedown+click on the menu button at (${sx},${sy})`);
+      rec("OS-level click leaves the AW menu open", samples.includes("true") || expanded === "true", `aria-expanded samples=${JSON.stringify(samples)}`);
     } else {
-      note(`native click did not open the menu (exit ${nat.status}, aria-expanded=${expanded}); trying a CDP click, which proves the menu works but NOT window-server hit-testing`);
+      note(`native click NOT delivered to the page (exit ${nat.status}); falling back to a CDP click, which proves the menu works but NOT window-server hit-testing`);
       await menuBtn.first().click();
       await sleep(500);
       expanded = await menuBtn.first().getAttribute("aria-expanded");
-      rec("CDP click opens the AW menu while the banner is displayed (native click unavailable)", expanded === "true", `aria-expanded=${expanded}`);
+      rec("CDP click opens the AW menu while the banner is displayed (OS-level click not delivered)", expanded === "true", `aria-expanded=${expanded}`);
     }
     await shellPage.screenshot({ path: join(out, "03-shell-menu-open.png") }).catch(() => undefined);
-    if (nativeWorked) await menuBtn.first().click().catch(() => undefined); // close it again so the Dismiss step starts clean
+    if ((await menuBtn.first().getAttribute("aria-expanded")) === "true") await menuBtn.first().click().catch(() => undefined); // close it again so the Dismiss step starts clean
     const still = await shellInfo();
     rec("banner still displayed after the menu click", still.children.length === withBanner.children.length, `children=${still.children.length}`);
   }
