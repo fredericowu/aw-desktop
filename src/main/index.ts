@@ -14,7 +14,8 @@ import { preflight } from "./preflight";
 import { classifyError, looksLikeEngineText, type ClassifiedError } from "./errorClassifier";
 import { appendDiagnostic, readDiagnosticTail } from "./diagnostics";
 import { platformFor } from "./enginePlatform";
-import { PodmanCommandError, UpgradeFailedError, WORKSPACE_IMAGE, pinnedImage, upgradeAvailable } from "./localRuntime";
+import { DISK_GROW_HOST_RESERVE_BYTES, PodmanCommandError, UpgradeFailedError, WORKSPACE_IMAGE, pinnedImage, upgradeAvailable } from "./localRuntime";
+import { DiskGrower } from "./diskGrow";
 import { WINDOWS_VM, hostFacts, vmFactsFromInspect, type VmFacts } from "./aboutFacts";
 import { readFileSync } from "node:fs";
 import { LocalWorkspaces, cachedIdentityPublicKey, identityPublicKey } from "./localWorkspaces";
@@ -429,6 +430,34 @@ async function reclaimSpace(id: string): Promise<{ status: number; body: Record<
   }
 }
 
+/** In-app disk grow. Claims the setup slot for the whole stop, resize and start, so it never races another operation. */
+const diskGrower = new DiskGrower(
+  {
+    plan: (id, gib) => local.runtime.planDiskGrow(id, gib),
+    track: (work) => local.trackOperation(work),
+    grow: (id, gib) => local.runtime.growDisk(id, gib),
+    restart: async (id) => (await local.retry(id, async () => cachedIdentityPublicKey() ?? (await identityPublicKey()))) && !!local.registry.get(id),
+    read: async (id) => {
+      let currentGiB: number | null = null;
+      try {
+        currentGiB = await local.runtime.currentDiskGiB(id);
+      } catch {
+        currentGiB = null;
+      }
+      return { currentGiB, hostFreeBytes: local.runtime.hostFreeFor(id) };
+    },
+    claim: () => setupSlot.claim(),
+    release: () => setupSlot.release(),
+  },
+  DISK_GROW_HOST_RESERVE_BYTES,
+);
+
+async function growDisk(id: string, gib: number): Promise<{ status: number; body: Record<string, unknown> }> {
+  const ws = local.registry.get(id);
+  if (!ws || ws.sub !== currentSub() || !currentToken) return { status: 403, body: { error: "unknown_workspace" } };
+  return diskGrower.start(id, gib);
+}
+
 /** About > engine block. The one place the engine is named; "bundled" is both the kind and the selection source (ADR 0001). */
 async function engineBlock(id: string) {
   const floor = local.runtime.engineFloor(id);
@@ -478,6 +507,8 @@ function desktopBridge(id: string) {
       return enginePreflight.run(id, engineProbe(id));
     },
     reclaimSpace: () => reclaimSpace(id),
+    diskInfo: async () => ({ ...(await diskGrower.options(id)), status: diskGrower.current(id) }),
+    growDisk: (gib: number) => growDisk(id, gib),
     requestUpgrade(): { status: number; body: Record<string, unknown> } {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub() || !currentToken) return { status: 403, body: { error: "unknown_workspace" } };

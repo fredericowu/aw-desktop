@@ -245,6 +245,7 @@ describe("desktop bridge (/desktop/v1)", () => {
   let requested = 0;
   let reclaimed = 0;
   let preflighted = 0;
+  const grown: number[] = [];
   beforeAll(async () => {
     dPort = await freePort();
     dFront = createFrontServer({
@@ -264,6 +265,11 @@ describe("desktop bridge (/desktop/v1)", () => {
         reclaimSpace: async () => {
           reclaimed++;
           return { status: 200, body: { ok: true, freed_bytes: 5 } };
+        },
+        diskInfo: async () => ({ current_gib: 40, options_gib: [80], status: { state: "idle" } }),
+        growDisk: async (gib: number) => {
+          grown.push(gib);
+          return { status: 202, body: { ok: true, target_gib: gib } };
         },
       },
     });
@@ -331,11 +337,47 @@ describe("desktop bridge (/desktop/v1)", () => {
     expect(JSON.parse(r.body)).toEqual({ ok: true, freed_bytes: 5 });
     expect(reclaimed).toBe(1);
   });
+  describe("engine/disk", () => {
+    const post = (headers: Record<string, string>, body: string, method = "POST") => get(dPort, "/desktop/v1/engine/disk", { method, headers, body });
+    const okH = () => ({ origin: origin(), "content-type": "application/json" });
+    it("GET answers the picker data, no-store", async () => {
+      const r = await get(dPort, "/desktop/v1/engine/disk");
+      expect(r.status).toBe(200);
+      expect(r.headers["cache-control"]).toBe("no-store");
+      expect(JSON.parse(r.body).options_gib).toEqual([80]);
+    });
+    it("POST is guarded: Origin, JSON type, method; nothing grows when refused", async () => {
+      const body = JSON.stringify({ disk_gib: 80, confirm: true });
+      expect((await post({ origin: "http://evil.com", "content-type": "application/json" }, body)).status).toBe(403);
+      expect((await post({ "content-type": "application/json" }, body)).status).toBe(403);
+      expect((await post({ origin: origin(), "content-type": "text/plain" }, body)).status).toBe(415);
+      expect((await post(okH(), body, "PUT")).status).toBe(405);
+      expect((await get(dPort, "/desktop/v1/engine/disk", { method: "POST", host: "evil.com", headers: okH(), body })).status).toBe(421);
+      expect(grown).toEqual([]);
+    });
+    it("POST needs confirm:true and a whole-number disk_gib, a bad body is 400, and none of them grow", async () => {
+      expect((await post(okH(), JSON.stringify({ disk_gib: 80 }))).status).toBe(400);
+      expect((await post(okH(), JSON.stringify({ disk_gib: 80, confirm: "true" }))).status).toBe(400);
+      expect((await post(okH(), JSON.stringify({ disk_gib: "80", confirm: true }))).status).toBe(400);
+      expect((await post(okH(), JSON.stringify({ disk_gib: 80.5, confirm: true }))).status).toBe(400);
+      expect((await post(okH(), "not json")).status).toBe(400);
+      expect((await post(okH(), "[]")).status).toBe(400);
+      expect((await post(okH(), JSON.stringify({ disk_gib: 80, confirm: true, pad: "x".repeat(5000) }))).status).toBe(400);
+      expect(grown).toEqual([]);
+    });
+    it("POST with Origin, JSON, confirm and a size runs it and relays status and body", async () => {
+      const r = await post(okH(), JSON.stringify({ disk_gib: 120, confirm: true }));
+      expect(r.status).toBe(202);
+      expect(JSON.parse(r.body)).toEqual({ ok: true, target_gib: 120 });
+      expect(grown).toEqual([120]);
+    });
+  });
   it("a bridge without the engine methods 404s those paths", async () => {
     const p = await freePort();
     const bare = createFrontServer({ uiPort: p, apiPort, staticDir: join(dir, "ui"), desktop: { about: async () => ({}), requestUpgrade: () => ({ status: 202, body: {} }) } });
     await bare.listen();
     expect((await get(p, "/desktop/v1/engine/preflight")).status).toBe(404);
+    expect((await get(p, "/desktop/v1/engine/disk")).status).toBe(404);
     expect((await get(p, "/desktop/v1/engine/reclaim", { method: "POST", headers: { origin: `http://127.0.0.1:${p}`, "content-type": "application/json" }, body: "{}" })).status).toBe(404);
     await bare.close();
   });

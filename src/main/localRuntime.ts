@@ -251,6 +251,38 @@ export interface RuntimeDeps {
   /** Allocated bytes of THIS workspace's own WSL disk file (ext4.vhdx), found under its own `home` only, or null when
    * it is not found exactly once. Windows only. Null means no credit for space free inside the file. */
   diskFileBytes?: (home: string) => number | null;
+  /** Logical (apparent) bytes of THIS machine's raw disk image under its own `home`, or null when it is not found exactly once.
+   * `podman machine set --disk-size` truncates this file before it saves the new size, so after a half-done resize the
+   * file can be larger than the saved setting. macOS only. */
+  machineDiskBytes?: (home: string, machine: string) => number | null;
+}
+
+/** The one `<machine>*.raw` image under `home` (bounded walk, symlinks not followed), its logical size; null on zero or several. */
+export function findMachineDiskBytes(home: string, machine: string): number | null {
+  const found: number[] = [];
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 12 || found.length > 1) return;
+    let ents;
+    try {
+      ents = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      if (e.isSymbolicLink()) continue;
+      const p = join(dir, e.name);
+      if (e.isDirectory()) walk(p, depth + 1);
+      else if (e.isFile() && e.name.startsWith(machine) && e.name.endsWith(".raw")) {
+        try {
+          found.push(statSync(p).size);
+        } catch {
+          found.push(-1);
+        }
+      }
+    }
+  };
+  walk(home, 0);
+  return found.length === 1 && found[0] >= 0 ? found[0] : null;
 }
 
 /** Bytes the Windows disk file holds beyond the guest's "used" (filesystem journal and tables), subtracted from the
@@ -293,6 +325,32 @@ export function findDiskFileBytes(home: string, platform: string = process.platf
   };
   walk(home, 0);
   return found.length === 1 && found[0] >= 0 ? found[0] : null;
+}
+
+const GIB = 1024 ** 3;
+/** Largest disk the picker may ask for. */
+export const MAX_DISK_GIB = 2048;
+/** Free space the host keeps beyond the growth itself, so a full guest disk never leaves the Mac without room. */
+export const DISK_GROW_HOST_RESERVE_BYTES = 10 * GIB;
+
+export type GrowDiskCode = "unsupported" | "invalid_size" | "unknown_current" | "not_larger" | "host_space_unknown" | "host_space" | "set_failed" | "verify_failed";
+
+/** A refusal or failure of a disk grow; `message` is shown to the user as is. */
+export class GrowDiskError extends Error {
+  constructor(readonly code: GrowDiskCode, message: string, readonly cause?: unknown) {
+    super(message);
+    this.name = "GrowDiskError";
+  }
+}
+
+/** DiskSize (GiB) from `podman machine inspect` JSON, or null when absent or unparseable. */
+export function parseMachineDiskGiB(stdout: string): number | null {
+  try {
+    const d = (JSON.parse(stdout) as Array<{ Resources?: { DiskSize?: unknown } }>)?.[0]?.Resources?.DiskSize;
+    return typeof d === "number" && Number.isFinite(d) && d > 0 ? d : null;
+  } catch {
+    return null;
+  }
 }
 
 export const machineName = (id: string) => `aw-${id}`;
@@ -509,6 +567,7 @@ export class LocalRuntime {
   private readonly clock: () => number;
   private readonly hostFree: (dir: string) => number | null;
   private readonly diskFile: (home: string) => number | null;
+  private readonly machineDisk: (home: string, machine: string) => number | null;
 
   constructor(
     private readonly cfg: RuntimeConfig,
@@ -531,6 +590,7 @@ export class LocalRuntime {
         }
       });
     this.diskFile = deps.diskFileBytes ?? findDiskFileBytes;
+    this.machineDisk = deps.machineDiskBytes ?? findMachineDiskBytes;
   }
 
   private get plat(): EnginePlatform {
@@ -770,6 +830,79 @@ export class LocalRuntime {
       freedBytes = 0;
     }
     return { removedImages, freedBytes, freeBytes };
+  }
+
+  /** Free bytes of the host volume that holds this workspace's VM disk, or null when unknown. */
+  hostFreeFor(id: string): number | null {
+    return this.hostFree(workspacePaths(this.cfg, id).home);
+  }
+
+  /**
+   * The disk size to grow FROM: the larger of the saved setting and the image file's real size. Podman 6 truncates the image to
+   * the new length before it saves the setting, so a `machine set` that failed half way leaves a file bigger than the setting;
+   * growing "to" a size under the file would then cut it and drop what the guest wrote beyond. Null when the setting is unreadable.
+   */
+  async currentDiskGiB(id: string): Promise<number | null> {
+    const saved = parseMachineDiskGiB(await this.machineInspect(id));
+    if (saved === null) return null;
+    const file = this.machineDisk(workspacePaths(this.cfg, id).home, machineName(id));
+    return file === null ? saved : Math.max(saved, Math.ceil(file / GIB));
+  }
+
+  /**
+   * Check that growing this workspace's VM disk to `targetGiB` is allowed, and say how it stands. Pure reads.
+   * Refuses (GrowDiskError) when the platform cannot resize, the size is not strictly larger than the current one
+   * (podman only grows: this is the no-shrink, no-data-loss guard), is past the cap, or the host volume cannot hold
+   * the growth plus a reserve. The disk is a sparse file, but the guest may fill all of it, so the host must be able to.
+   */
+  async planDiskGrow(id: string, targetGiB: number): Promise<{ currentGiB: number; hostFreeBytes: number }> {
+    if (this.plat.dataLayout !== "host") throw new GrowDiskError("unsupported", "Growing the disk is not available on this platform yet.");
+    if (!Number.isInteger(targetGiB) || targetGiB <= 0) throw new GrowDiskError("invalid_size", "Pick a whole number of GiB.");
+    if (targetGiB > MAX_DISK_GIB) throw new GrowDiskError("invalid_size", `The disk cannot be larger than ${MAX_DISK_GIB} GiB.`);
+    const currentGiB = await this.currentDiskGiB(id);
+    if (currentGiB === null) throw new GrowDiskError("unknown_current", "Could not read the current disk size, so nothing was changed.");
+    if (targetGiB <= currentGiB) {
+      throw new GrowDiskError("not_larger", `The disk is already ${currentGiB} GiB. Choose a larger size; a disk cannot be made smaller.`);
+    }
+    const hostFreeBytes = this.hostFree(workspacePaths(this.cfg, id).home);
+    if (hostFreeBytes === null) throw new GrowDiskError("host_space_unknown", "Could not read the free space on this computer, so nothing was changed.");
+    const needBytes = (targetGiB - currentGiB) * GIB + DISK_GROW_HOST_RESERVE_BYTES;
+    if (hostFreeBytes < needBytes) {
+      throw new GrowDiskError(
+        "host_space",
+        `Not enough free space on this computer: growing to ${targetGiB} GiB needs about ${Math.ceil(needBytes / GIB)} GiB free and ${Math.floor(hostFreeBytes / GIB)} GiB is free.`,
+      );
+    }
+    return { currentGiB, hostFreeBytes };
+  }
+
+  /**
+   * Grow the VM disk of ONE workspace: re-check, stop the workspace containers and the machine, `machine set --disk-size`,
+   * confirm the new size. Growing only: the guest filesystem is extended by CoreOS on the next boot, so nothing on the disk
+   * is rewritten. The caller starts the workspace again (also after a failure, so a refused or failed grow never strands it).
+   */
+  async growDisk(id: string, targetGiB: number): Promise<{ previousGiB: number; newGiB: number }> {
+    const { currentGiB } = await this.planDiskGrow(id, targetGiB);
+    await this.stop(id);
+    try {
+      await this.machineCmd(id, ["machine", "set", "--disk-size", String(targetGiB), machineName(id)], 120_000);
+    } catch (err) {
+      // A failed set can still have extended the image, so re-read what is really there instead of promising "nothing changed".
+      const after = await this.currentDiskGiB(id).catch(() => null);
+      const partial = after !== null && after > currentGiB;
+      throw new GrowDiskError(
+        "set_failed",
+        partial
+          ? `The disk resize stopped part way: the disk file is now ${after} GiB. It was not shrunk, and the workspace will be started again. Later grows are checked against the real size.`
+          : "The disk could not be resized. Nothing was changed and the workspace will be started again.",
+        err,
+      );
+    }
+    const now = parseMachineDiskGiB(await this.machineInspect(id));
+    if (now !== targetGiB) {
+      throw new GrowDiskError("verify_failed", `The disk size reads ${now ?? "unknown"} GiB after resizing, not ${targetGiB} GiB.`);
+    }
+    return { previousGiB: currentGiB, newGiB: now };
   }
 
   /** Create the in-distro data dirs (no-op on a host layout). Idempotent; needs the machine running. */
