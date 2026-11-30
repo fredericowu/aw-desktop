@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { decideActivate } from "./dockActivate";
 import { app, clipboard, ipcMain, powerMonitor, BrowserWindow, Menu } from "electron";
 import { APEX, CONSOLE_BASE, workspaceUrl } from "./config";
 import * as api from "./apiClient";
@@ -838,5 +839,17 @@ app.on("window-all-closed", () => {
 });
 
 app.on("activate", () => {
-  if (BrowserWindow.getAllWindows().length === 0) void bootstrap();
+  const shell = shellWindow && !shellWindow.isDestroyed() ? shellWindow : null;
+  const auth = liveAuthWindow();
+  const action = decideActivate({ shellAlive: !!shell, authAlive: !!auth, stage: state.stage });
+  if (action === "bootstrap") {
+    void bootstrap();
+    return;
+  }
+  const win = action === "show-shell" ? shell : auth;
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+  if (action === "show-auth-as-picker") setState({ stage: "picker", openError: null });
 });
