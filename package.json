@@ -18,7 +18,7 @@
     "e2e:phaseE:recovery": "node e2e/phaseE/recovery.mjs"
   },
   "dependencies": {
-    "electron-updater": "^6.3.9"
+    "electron-updater": "^6.8.12"
   },
   "devDependencies": {
     "@electron/notarize": "^3.0.1",
