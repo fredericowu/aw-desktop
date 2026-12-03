@@ -3,6 +3,9 @@ import { GrowDiskError, MAX_DISK_GIB } from "./localRuntime";
 /** Sizes the picker offers; only those above the current disk and within host space are returned. */
 export const DISK_SIZE_CHOICES_GIB = [80, 120, 160, 240, 320, 480, 640] as const;
 
+/** Shown in Settings when the platform cannot grow the disk. */
+export const GROW_UNSUPPORTED_REASON = "The disk size is not enforced on Windows, so there is nothing to grow here. The workspace can use the free space on this computer.";
+
 export type DiskGrowPhase = "checking" | "stopping" | "resizing" | "starting";
 
 export interface DiskGrowStatus {
@@ -20,6 +23,9 @@ export interface DiskGrowOptions {
   /** Sizes above current_gib that the host can hold. Empty when none fits. */
   options_gib: number[];
   max_gib: number;
+  /** false where the platform cannot enforce a disk size (Windows/WSL): the UI hides Grow and shows the reason. */
+  grow_supported: boolean;
+  grow_unsupported_reason?: string;
 }
 
 /** The runtime and app pieces the grower drives; the real ones are wired in index.ts. */
@@ -31,6 +37,8 @@ export interface DiskGrowDeps {
   restart(id: string): Promise<boolean>;
   /** Read the current size and host free space without a target (for the picker). */
   read(id: string): Promise<{ currentGiB: number | null; hostFreeBytes: number | null }>;
+  /** Whether this platform can resize the disk at all. Absent = supported. */
+  supported?(): boolean;
   /** Claim and release the app-wide setup slot; claim false = another operation runs. */
   claim(): boolean;
   release(): void;
@@ -50,12 +58,16 @@ export class DiskGrower {
   }
 
   async options(id: string): Promise<DiskGrowOptions> {
+    if (this.deps.supported && !this.deps.supported()) {
+      const { currentGiB, hostFreeBytes } = await this.deps.read(id);
+      return { current_gib: currentGiB, host_free_bytes: hostFreeBytes, options_gib: [], max_gib: MAX_DISK_GIB, grow_supported: false, grow_unsupported_reason: GROW_UNSUPPORTED_REASON };
+    }
     const { currentGiB, hostFreeBytes } = await this.deps.read(id);
     const options =
       currentGiB === null || hostFreeBytes === null
         ? []
         : DISK_SIZE_CHOICES_GIB.filter((g) => g > currentGiB && g <= MAX_DISK_GIB && hostFreeBytes >= (g - currentGiB) * 1024 ** 3 + this.reserveBytes);
-    return { current_gib: currentGiB, host_free_bytes: hostFreeBytes, options_gib: [...options], max_gib: MAX_DISK_GIB };
+    return { current_gib: currentGiB, host_free_bytes: hostFreeBytes, options_gib: [...options], max_gib: MAX_DISK_GIB, grow_supported: true };
   }
 
   /**
