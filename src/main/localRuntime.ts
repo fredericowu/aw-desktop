@@ -849,6 +849,11 @@ export class LocalRuntime {
     return file === null ? saved : Math.max(saved, Math.ceil(file / GIB));
   }
 
+  /** False where the disk size is not enforced (Windows/WSL: the distro grows on its own), so a grow would only be refused. */
+  canGrowDisk(): boolean {
+    return this.plat.dataLayout === "host";
+  }
+
   /**
    * Check that growing this workspace's VM disk to `targetGiB` is allowed, and say how it stands. Pure reads.
    * Refuses (GrowDiskError) when the platform cannot resize, the size is not strictly larger than the current one
@@ -856,7 +861,7 @@ export class LocalRuntime {
    * the growth plus a reserve. The disk is a sparse file, but the guest may fill all of it, so the host must be able to.
    */
   async planDiskGrow(id: string, targetGiB: number): Promise<{ currentGiB: number; hostFreeBytes: number }> {
-    if (this.plat.dataLayout !== "host") throw new GrowDiskError("unsupported", "Growing the disk is not available on this platform yet.");
+    if (!this.canGrowDisk()) throw new GrowDiskError("unsupported", "Growing the disk is not available on this platform yet.");
     if (!Number.isInteger(targetGiB) || targetGiB <= 0) throw new GrowDiskError("invalid_size", "Pick a whole number of GiB.");
     if (targetGiB > MAX_DISK_GIB) throw new GrowDiskError("invalid_size", `The disk cannot be larger than ${MAX_DISK_GIB} GiB.`);
     const currentGiB = await this.currentDiskGiB(id);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DiskGrower, type DiskGrowDeps } from "../src/main/diskGrow";
+import { DiskGrower, GROW_UNSUPPORTED_REASON, type DiskGrowDeps } from "../src/main/diskGrow";
 import { GrowDiskError } from "../src/main/localRuntime";
 
 const GIB = 1024 ** 3;
@@ -133,6 +133,16 @@ describe("DiskGrower", () => {
     expect(g.current("a").state).toBe("done");
     expect(g.current("b")).toEqual({ state: "idle" });
   });
+  it("options: grow_supported false with a reason and no sizes when the platform cannot grow", async () => {
+    const { g } = make({ supported: () => false });
+    expect(await g.options("a")).toMatchObject({ options_gib: [], grow_supported: false, grow_unsupported_reason: GROW_UNSUPPORTED_REASON });
+  });
+
+  it("options: grow_supported true on a platform that can grow", async () => {
+    const { g } = make({ supported: () => true });
+    expect(await g.options("a")).toMatchObject({ grow_supported: true });
+  });
+
   it("options: only sizes above current that the host can hold with the reserve", async () => {
     // 40 now, 100 GiB free: 80 needs 40+10=50 ok, 120 needs 80+10=90 ok, 160 needs 120+10=130 no.
     const { g } = make();

@@ -446,6 +446,7 @@ const diskGrower = new DiskGrower(
       }
       return { currentGiB, hostFreeBytes: local.runtime.hostFreeFor(id) };
     },
+    supported: () => local.runtime.canGrowDisk(),
     claim: () => setupSlot.claim(),
     release: () => setupSlot.release(),
   },
