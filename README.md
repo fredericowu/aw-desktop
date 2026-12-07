@@ -1,15 +1,80 @@
-# aw-desktop
+<div align="center">
 
-Native macOS shell for **aw-workspace** — a signed, notarized, auto-updating
-Electron thin client. Its main window is a Chromium `BrowserWindow` loading
-the hosted workspace UI **unmodified**, at `https://<slug>.workspace.<apex>`.
-There is no custom dashboard: native (local) screens exist only for splash,
-login/signup, and the workspace picker.
+<h1>❯ AW Desktop</h1>
 
-Design doc: Kanban card `4175bf3b-9510-8104-8c21-f5008b4d708b`
-("Productize AW Workspace: Mac installer Phase 1 — architecture/build
-plan"). This repo implements that design; read the card before changing the
-shape of auth, session handoff, or the window model.
+<p><strong>Your AW workspaces, one window away.</strong><br>
+A native desktop app for <a href="https://github.com/fredericowu/aw-workspace">AW Workspace</a>: sign in once,
+open a hosted workspace, or run one on your own machine.</p>
+
+<p>
+<a href="https://github.com/fredericowu/aw-desktop/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/fredericowu/aw-desktop?style=for-the-badge&color=f5a623&labelColor=111318"></a>
+<img alt="Platforms: macOS and Windows" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-f5a623?style=for-the-badge&labelColor=111318">
+<img alt="Built with Electron" src="https://img.shields.io/badge/built%20with-Electron-f5a623?style=for-the-badge&labelColor=111318">
+<img alt="TypeScript and React" src="https://img.shields.io/badge/TypeScript-React-f5a623?style=for-the-badge&labelColor=111318">
+</p>
+
+<p><a href="https://github.com/fredericowu/aw-desktop/releases/latest"><strong>Download the latest release</strong></a></p>
+
+<img src="docs/screenshots/sign-in.png" alt="AW Desktop sign-in: email, password and Continue with Google" width="300">
+&nbsp;&nbsp;
+<img src="docs/screenshots/sandbox-picker.png" alt="Workspace picker with Local and Cloud sections" width="300">
+
+</div>
+
+## What it is
+
+AW Desktop is a thin, native shell around the real AW workspace UI. There is no custom dashboard to learn: after
+you sign in, the window loads your workspace exactly as it runs in the browser, with the app handling the parts a
+browser can't.
+
+## Features
+
+| | |
+|---|---|
+| **One sign-in** | Email and password, or **Continue with Google** through your system browser. **Forgot password?** sends a one-time email code. |
+| **Local and cloud in one picker** | **Local** workspaces run on this machine, **Cloud** workspaces are hosted. Switch any time with **Workspace → Switch Workspace…** (⌘⇧W on Mac, Ctrl+Shift+W on Windows). |
+| **Runs a workspace on your machine** | A bundled container engine (Podman) means nothing else to install. Create a local workspace and the app sets it up for you. |
+| **Checks before it creates** | A silent preflight verifies the engine and free disk space. If something is short, you get a plain message with the exact shortfall instead of a half-built workspace. |
+| **Upgrade on your terms** | A local workspace keeps the core it was created with. When a newer one ships, the row offers **Upgrade workspace** after a confirmation, with rollback if anything fails. |
+| **Disk space, handled** | A low-storage notice appears before you hit a wall, and **Settings → About → Grow disk** enlarges the engine disk from the app (macOS). |
+| **Your session stays safe** | Sessions are stored through the OS keychain (Electron `safeStorage`). If the keychain is unavailable, you see a warning and the session lives in memory only. |
+| **Stays current** | Packaged builds update themselves from GitHub Releases. |
+
+## Install
+
+Get the installer for your platform from the [latest release](https://github.com/fredericowu/aw-desktop/releases/latest).
+
+| Platform | Download | Install |
+|---|---|---|
+| macOS (Apple Silicon) | `AW-Desktop-<version>-arm64.dmg` | Open the `.dmg` and drag **AW Desktop** to **Applications**. |
+| Windows | `AW-Desktop-Setup-<version>.exe` | Run the installer. |
+
+> **Unsigned builds.** Until signing credentials are configured for a release, macOS shows an "unidentified
+> developer" warning (right-click, then **Open**) and Windows shows SmartScreen (**More info**, then **Run
+> anyway**). The release notes say which applies to each build. Details are in [Releasing](#releasing-macos--windows).
+
+## Quick start
+
+1. Open **AW Desktop** and sign in.
+2. Pick a workspace under **Local** or **Cloud** to open it.
+3. To run one on this machine, choose **Local → + Create new workspace**, name it and create it. The first
+   setup downloads the engine image, so allow a few minutes.
+
+---
+
+# Developer documentation
+
+Everything below is for people building, testing, releasing or operating AW Desktop.
+
+## Design
+
+Native shell for **aw-workspace**: a signed, notarized, auto-updating Electron thin client. Its main window is a
+Chromium `BrowserWindow` loading the hosted workspace UI **unmodified**, at `https://<slug>.workspace.<apex>`.
+Native (local) screens exist only for splash, login/signup, and the workspace picker.
+
+Design doc: Kanban card `4175bf3b-9510-8104-8c21-f5008b4d708b` ("Productize AW Workspace: Mac installer Phase 1,
+architecture/build plan"). This repo implements that design; read the card before changing the shape of auth, session
+handoff, or the window model.
 
 ## Architecture
 
@@ -95,6 +160,17 @@ desktop needs a newer UI. The script also writes `build-info.json` into the
 packaged resources (desktop commit, tag, UI commit, workflow run id). Set
 `AW_UI_SRC=/path/to/aw-workspace-ui` to reuse a local checkout (skips the pin), or
 `AW_UI_REPO_TOKEN` only if you point it at a private fork.
+
+## README screenshots
+
+`e2e/readme-shots.mjs` regenerates `docs/screenshots/` from the real packaged app against `e2e/mock-backend.mjs` (started as in the harness section below). Run it
+**only on a Mac, with `HOME` pointed at a scratch directory** (no `~/.awd`, no `local-workspaces.json`) and a fresh
+`--user-data-dir`. Never launch a second instance on the owner's own profile: it stops that profile's engine VM.
+If one is left running, end it with `kill -9`.
+
+```bash
+HOME=<scratch>/home NODE_TLS_REJECT_UNAUTHORIZED=0 node e2e/readme-shots.mjs "dist/mac-arm64/AW Desktop.app" <work> <port>
+```
 
 ## E2E harness (packaged app, macOS)
 
