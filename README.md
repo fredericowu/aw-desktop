@@ -163,13 +163,19 @@ packaged resources (desktop commit, tag, UI commit, workflow run id). Set
 
 ## README screenshots
 
-`e2e/readme-shots.mjs` regenerates `docs/screenshots/` from the real packaged app against `e2e/mock-backend.mjs` (started as in the harness section below). Run it
-**only on a Mac, with `HOME` pointed at a scratch directory** (no `~/.awd`, no `local-workspaces.json`) and a fresh
-`--user-data-dir`. Never launch a second instance on the owner's own profile: it stops that profile's engine VM.
-If one is left running, end it with `kill -9`.
+`e2e/readme-shots.mjs` captures `sign-in.png` and `sandbox-picker.png` into the work directory's `shots/`
+subdirectory, using the packaged app and `e2e/mock-backend.mjs` (start the mock as in the harness section below).
+Copy those two files to `docs/screenshots/` to update the README images.
+
+Run it **only on a Mac, with `HOME` pointed at a scratch directory** (no `~/.awd`, no `local-workspaces.json`) and a
+fresh `--user-data-dir` (the script sets one under the work directory). Never launch a second instance on the owner's
+own profile: it stops that profile's engine VM. If one is left running, end it with `kill -9`.
 
 ```bash
-HOME=<scratch>/home NODE_TLS_REJECT_UNAUTHORIZED=0 node e2e/readme-shots.mjs "dist/mac-arm64/AW Desktop.app" <work> <port>
+SCRATCH=/path/to/scratch   # becomes HOME for the app
+WORK=/path/to/work         # screenshots land in "$WORK/shots"
+PORT=8455                  # the port the mock backend listens on
+HOME="$SCRATCH" NODE_TLS_REJECT_UNAUTHORIZED=0 node e2e/readme-shots.mjs "dist/mac-arm64/AW Desktop.app" "$WORK" "$PORT"
 ```
 
 ## E2E harness (packaged app, macOS)

@@ -11,7 +11,7 @@ const shots = join(work, "shots"); mkdirSync(shots, { recursive: true });
 const app = await electron.launch({
   executablePath: join(appPath, "Contents/MacOS/AW Desktop"),
   args: [`--user-data-dir=${join(work, "userdata")}`, "--ignore-certificate-errors"],
-  env: { ...process.env, AW_DESKTOP_APEX: `127.0.0.1.nip.io:${port}`, NODE_TLS_REJECT_UNAUTHORIZED: "0" },
+  env: { ...process.env, AW_DESKTOP_APEX: `127.0.0.1.nip.io:${port}`, AW_UPDATER_NO_DOWNLOAD: "1", NODE_TLS_REJECT_UNAUTHORIZED: "0" },
 });
 // Same harness-only stubs as run.mjs: a headless Mac cannot answer the Keychain prompt, and the apex carries a port.
 await app.evaluate(({ session, safeStorage }) => {
@@ -20,7 +20,6 @@ await app.evaluate(({ session, safeStorage }) => {
 });
 const authPage = async () => { for (let i = 0; i < 50; i++) { const w = app.windows().find((x) => !x.url().includes(".workspace.")); if (w) return w; await new Promise((r) => setTimeout(r, 200)); } throw new Error("no auth window"); };
 const snap = async (page, name) => { await page.screenshot({ path: join(shots, name + ".png") }); console.log("SHOT", name); };
-const menu = (label) => app.evaluate(({ Menu }, l) => { const ws = Menu.getApplicationMenu().items.find((i) => i.label === "Workspace"); ws.submenu.items.find((i) => i.label.startsWith(l)).click(); return true; }, label);
 
 const page = await authPage();
 await page.waitForSelector('input[type="email"]', { timeout: 15000 });
