@@ -2,65 +2,13 @@
 
 Maintainer notes. The product overview is in the [README](../README.md).
 
-Native macOS shell for **aw-workspace** — a signed, notarized, auto-updating
-Electron thin client. Its main window is a Chromium `BrowserWindow` loading
-the hosted workspace UI **unmodified**, at `https://<slug>.workspace.<apex>`.
-There is no custom dashboard: native (local) screens exist only for splash,
-login/signup, and the workspace picker.
+This repo is the app: build, test and release notes. Design and internals live in aw-workspace's `docs/design`:
 
-Design doc: Kanban card `4175bf3b-9510-8104-8c21-f5008b4d708b`
-("Productize AW Workspace: Mac installer Phase 1 — architecture/build
-plan"). This repo implements that design; read the card before changing the
-shape of auth, session handoff, or the window model.
-
-## Architecture
-
-- `src/main/` — main process: window lifecycle (`windows.ts`), the
-  aw-backend identity client (`apiClient.ts`), encrypted session storage via
-  Electron `safeStorage` (`authStore.ts`), cookie injection into the shell
-  window's session (`cookie.ts`), the Google SSO custom-scheme handoff
-  (`oauth.ts`), and `electron-updater` wiring (`updater.ts`).
-- `src/preload/` — exposes a minimal `window.aw` bridge
-  (`src/shared/types.ts#AwBridge`) to the **auth window only**. It is never
-  attached to the shell window that renders the real workspace UI.
-- `src/renderer/` — the local screens (splash, login/signup/forgot-password,
-  workspace picker), Vite + React + TS. Visual identity ("Signal Amber",
-  Inter, the "❯ aw" wordmark) is reused from the UX-Proto click-through at
-  project `aw-desktop-app` (card `4175bf3b-9510-81a8-9917-dce61a9ff908`), not
-  invented here.
-
-### Auth flow
-
-Login/signup/forgot-password run entirely in the **main process**, not the
-renderer — a renderer-origin `fetch()` silently drops the backend's
-`SameSite=Lax` cookie, which is exactly the native-app auth bug this design
-calls out. The main process:
-
-1. Calls `aw-backend`'s existing identity endpoints directly
-   (`/api/identity/login`, `/api/signup`, `/api/identity/refresh`,
-   `/api/identity/me`, `/api/identity/email-code/{start,verify}`).
-2. Persists the returned JWT via `safeStorage` (Keychain-backed).
-3. Injects it as the `aw_id_jwt` cookie into the shell window's session,
-   matching `_issue_identity_cookie`/`_cookie_domain_for` in aw-backend
-   attribute-for-attribute, so the workspace SPA's own
-   `/api/auth/status` gate passes with zero UI changes.
-4. Google SSO opens the **system browser** (Google rejects embedded
-   webviews) on `/api/identity/google/start?client=mac`, and receives the
-   one-time code back on the `awdesktop://auth` custom scheme — see
-   "Backend dependency" below.
-5. Forgot-password reuses the same passwordless email-code login console
-   already has — there is no separate password-reset flow (Frederico's
-   2026-11-13 decision on the design card).
-
-### Backend dependency — NATIVE_CLIENTS
-
-The Google SSO handoff needs exactly one change on `aw-backend`:
-`"mac": "awdesktop://auth"` added to `NATIVE_CLIENTS` in
-`src/api/native_oauth_handoff.py`. Shipped alongside this scaffold as a
-separate PR against `fredericowu/aw-backend` (that repo is PR-first); until
-it merges, the Google SSO button will open the browser but the sign-in
-sheet will never come back (a wrong/missing scheme doesn't error — see that
-file's own warning).
+- [Architecture and auth flow](https://github.com/fredericowu/aw-workspace/blob/master/docs/design/aw-desktop-architecture.md)
+- [Upgrading an existing local workspace](https://github.com/fredericowu/aw-workspace/blob/master/docs/design/aw-desktop-workspace-upgrade.md)
+- [Engine disk size and the grow-disk bridge](https://github.com/fredericowu/aw-workspace/blob/master/docs/design/aw-desktop-engine-disk.md)
+- [Install readiness and storage recovery](https://github.com/fredericowu/aw-workspace/blob/master/docs/design/aw-desktop-engine-storage.md)
+- [ADR 0001: managed, bundled engine](https://github.com/fredericowu/aw-workspace/blob/master/docs/design/aw-desktop-adr-0001-managed-bundled-engine.md)
 
 ## Running locally (unsigned)
 
@@ -132,25 +80,6 @@ Once those are set as GitHub Actions secrets on this repo, pushing a `v*`
 tag (or a manual `workflow_dispatch`) builds, signs, notarizes, and
 publishes a GitHub Release that `electron-updater` consumes.
 
-## Upgrading an existing local workspace
-
-A local workspace is pinned to the core image it was created with (`LocalWorkspace.image`; absent = v0.158.0) and its
-source tree is a bind mount seeded from that image, so a new app build never changes it by itself. A picker row whose
-core is older than the bundled `WORKSPACE_IMAGE` shows **Upgrade workspace** (`upgrade_available`). It is explicit: a
-confirmation dialog first, never automatic. `LocalRuntime.upgrade` then, for that one workspace only:
-
-1. pulls the bundled image and stages its source tree beside the workspace dir (the old core keeps serving);
-2. stops the old core (container kept) and takes a `pg_dump` of the workspace database;
-3. swaps the image-owned top-level entries by rename, parking the old ones (never `UPGRADE_PRESERVED`: `.aw-workspace`
-   with installed apps and secrets, `apps`, `repos`, CLI credentials);
-4. recreates the core on the new image (old container renamed, not removed) and waits for health;
-5. only then persists the new pin, and discards the parked entries, dump and old container.
-
-Any failure after step 2 reverses it exactly (drops the new core, restores the dump if the new core ever ran, renames the
-parked entries back, restarts the old container) and the pin stays unchanged. A journal (`upgrade.json` in the workspace
-data dir) lets the next start finish a rollback that was itself interrupted. It never uses `bootstrap-workspace --force`
-or unlink, and never removes the VM, postgres or redis. Real-podman hooks: `e2e/phaseE/README.md`.
-
 ## Releasing (macOS + Windows)
 
 `.github/workflows/release.yml` ("Desktop Release") builds and publishes
@@ -202,54 +131,3 @@ unsigned: macOS shows a Gatekeeper "unidentified developer" warning
 (right-click → Open bypasses it), Windows shows a SmartScreen warning
 ("More info" → "Run anyway" bypasses it). Both are expected and should be
 called out plainly in the Release notes, not hidden.
-
-## Engine disk size (macOS)
-
-Each local workspace runs in its own Podman machine whose disk is a sparse file,
-so the size is a ceiling, not an up-front cost. New macOS workspaces are created
-with `DARWIN_DEFAULT_DISK_GIB` (80 GiB, `src/main/enginePlatform.ts`); machines
-created by v0.1.21 and earlier are 40 GiB and are never resized automatically.
-Windows uses one shared WSL2 VM and ignores the setting. There is no UI or
-environment knob for the creation size yet: change the constant, or pass
-`machine.diskGiB` to the runtime.
-
-The low-storage notice appears when the machine has less than 10 GiB free
-(`ENGINE_MIN_FREE_BYTES`). On a 40 GiB machine the core image, a Kali app
-(about 12.6 GB) and code-server leave about 13 GiB, so it trips quickly.
-
-Grow an existing machine by hand (it can only grow, and must be stopped; quit
-AW Desktop first). `<id>` is the workspace folder under `~/.awd/`, and `podman`
-is the one bundled in the app at `Contents/Resources/engine/bin/podman`:
-
-```bash
-export HOME=~/.awd/<id>/home
-podman machine list                                  # note the name and DISK SIZE
-podman machine stop aw-<id>
-podman machine set --disk-size 80 aw-<id>            # GiB, larger than the current size
-podman machine start aw-<id>
-podman machine ssh aw-<id> df -h /var                # the filesystem grows on boot
-```
-
-Data is kept: only the virtual disk's ceiling changes. The host volume must
-have room for what the VM actually uses, not for the full size.
-
-### Grow the disk from the app
-
-Settings > About has a Grow disk control (macOS). It calls the local bridge, which
-`LocalRuntime.growDisk` (`src/main/localRuntime.ts`) and `DiskGrower`
-(`src/main/diskGrow.ts`) serve:
-
-- `GET /desktop/v1/engine/disk` returns `{current_gib, host_free_bytes, options_gib, max_gib, status}`.
-  `options_gib` holds only sizes above the current disk that the host can hold.
-  `status.state` is `idle`, `running` (with `phase`: `stopping`, `starting`), `done` or `failed` (with `message`).
-- `POST /desktop/v1/engine/disk` with `{"disk_gib": 120, "confirm": true}` (loopback Origin and JSON type,
-  like `/engine/reclaim`). It answers `202` and works in the background; `400` with a reason when the size is refused;
-  `409` when another operation (start, upgrade, remove, reclaim, another grow) holds the setup slot.
-
-The grow only ever grows. It is refused, before anything is stopped, when the size is not larger than the current
-one (a disk cannot shrink; "current" is the larger of the saved setting and the real size of the machine's `.raw` image, so a half-done resize can never be cut back), is above 2048 GiB, the current size cannot be read, or the host volume has less free
-space than the growth plus a 10 GiB reserve (`DISK_GROW_HOST_RESERVE_BYTES`). Then it stops the workspace containers and the
-machine, runs `podman machine set --disk-size N aw-<id>`, re-reads the size to confirm, and starts the workspace
-again, also after a failure. CoreOS extends the filesystem on that boot, so no data is rewritten. The workspace page
-is down for roughly 1 to 3 minutes; the bridge keeps answering, so the page can show progress. Windows is refused
-(`unsupported`): WSL2 has no per-workspace disk size.
