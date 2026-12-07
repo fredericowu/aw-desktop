@@ -79,6 +79,9 @@ AW_DESKTOP_APEX=your-dev-apex.example.com npm run dev
 ## Building a local, unsigned package
 
 ```bash
+npm ci
+bash scripts/fetch-ui.sh       # bundled workspace UI + build-info.json
+bash scripts/fetch-engine.sh   # bundled container engine (macOS)
 npm run dist
 ```
 
@@ -106,7 +109,9 @@ packaged resources (desktop commit, tag, UI commit, workflow run id). Set
 (no browser download needed, Electron is driven directly):
 
 ```bash
-npm ci && npm run dist
+npm ci
+bash scripts/fetch-ui.sh && bash scripts/fetch-engine.sh
+npm run dist
 node e2e/mock-backend.mjs <port> <cert.pem> <key.pem> <work>/mock.jsonl &
 NODE_TLS_REJECT_UNAUTHORIZED=0 node e2e/run.mjs "dist/mac-arm64/AW Desktop.app" <work> <port>
 ```

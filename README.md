@@ -42,8 +42,18 @@ waiting. Opening one takes a click.
 
 ## Install
 
-1. Download the latest installer for your system from the
-   [Releases page](https://github.com/fredericowu/aw-desktop/releases):
+**Requirements**
+
+- **Mac:** Apple Silicon (M1 or later) with at least 8 GB of memory. Intel Macs
+  are not supported.
+- **Windows:** a 64-bit (x64) PC with at least 8 GB of memory, with WSL
+  (Windows Subsystem for Linux) enabled and the built-in OpenSSH client
+  installed. AW Desktop tells you if either is missing and shows how to fix it.
+
+**Steps**
+
+1. Download the installer for your system from the
+   [latest stable release](https://github.com/fredericowu/aw-desktop/releases/latest):
    a `.dmg` for macOS, or the installer `.exe` for Windows.
 2. Open it and follow the prompts.
 3. Launch **AW Desktop**, sign in or create an account, and create your first
