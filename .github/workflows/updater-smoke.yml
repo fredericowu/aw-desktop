@@ -5,6 +5,7 @@ name: Updater Smoke
 # `result`, no logger TypeError. Read-only and secret-free: nothing is published, signed or notarized,
 # and the harness refuses to launch if the configured feed could offer a downloadable update.
 # Deliberately NOT a required check: it reads the live GitHub feed, so an outage would red it.
+# Completion is forwarded to Devteam Code Review via its workflow_run list (PR #95), so a green run re-attempts the merge.
 on:
   workflow_dispatch:
     inputs:
