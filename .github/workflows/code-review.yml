@@ -6,7 +6,7 @@ on:
   issue_comment:
     types: [created]
   workflow_run:
-    workflows: ["Rollout Validation"]
+    workflows: ["Rollout Validation", "Updater Smoke"]
     types: [completed]
 
 concurrency:
