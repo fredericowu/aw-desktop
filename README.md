@@ -1,46 +1,48 @@
-# AW Desktop
+<div align="center">
 
-**Your AW workspace, running on your own computer.**
+<h1>❯ AW Desktop</h1>
 
-AW Desktop is the native app for macOS and Windows that gives you a private
-[AW workspace](https://github.com/fredericowu/aw-workspace) without setting up
-servers, containers or terminals. Install it, sign in, press **Create new
-workspace**, and a few minutes later your workspace opens in its own window.
+<p><strong>Your AW workspaces, one window away.</strong><br>
+A native desktop app for <a href="https://github.com/fredericowu/aw-workspace">AW Workspace</a>: sign in once,
+open a hosted workspace, or run one on your own machine.</p>
 
-![Sign in to AW Desktop](docs/screenshots/login.png)
+<p>
+<a href="https://github.com/fredericowu/aw-desktop/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/fredericowu/aw-desktop?style=for-the-badge&color=f5a623&labelColor=111318"></a>
+<img alt="Platforms: macOS and Windows" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-f5a623?style=for-the-badge&labelColor=111318">
+<img alt="Built with Electron" src="https://img.shields.io/badge/built%20with-Electron-f5a623?style=for-the-badge&labelColor=111318">
+<img alt="TypeScript and React" src="https://img.shields.io/badge/TypeScript-React-f5a623?style=for-the-badge&labelColor=111318">
+</p>
 
-## What you get
+<p><a href="https://github.com/fredericowu/aw-desktop/releases/latest"><strong>Download the latest release</strong></a></p>
 
-- **A workspace of your own, on your machine.** Your data, your apps and your
-  secrets stay on your computer. Nothing is uploaded to run it.
-- **One-click setup.** AW Desktop prepares everything a workspace needs in the
-  background and shows plain-language progress while it does. You can leave the
-  window open and keep working.
-- **Several workspaces side by side.** Keep a workspace per project, client or
-  experiment. Start, stop and remove each one independently from the picker.
-- **The full AW workspace UI.** The window you open is the real workspace: the
-  same apps, agents, knowledge base and tools you get anywhere else.
-- **Sign in your way.** Email and password, a one-time email code (also how you
-  recover a forgotten password), or Continue with Google.
-- **Stays up to date.** The app updates itself. Existing workspaces are never
-  changed behind your back: when a newer workspace version is available, the
-  workspace shows **Upgrade workspace** and asks before doing anything. Your
-  data and installed apps are kept, and if an upgrade fails it is rolled back
-  automatically.
-- **Room to grow.** On macOS, a workspace's disk can be enlarged from
-  Settings > About when you start running low on space, and AW Desktop warns
-  you before you run out.
-- **Cloud workspaces: coming soon.** Hosted workspaces will appear next to your
-  local ones in the same picker.
+<img src="docs/screenshots/sign-in.png" alt="AW Desktop sign-in: email, password and Continue with Google" width="300">
+&nbsp;&nbsp;
+<img src="docs/screenshots/sandbox-picker.png" alt="Workspace picker with Local and Cloud sections" width="300">
 
-## Your workspaces at a glance
+</div>
 
-![The workspace picker](docs/screenshots/picker.png)
+## What it is
 
-Every workspace shows whether it is running, can be started, or has an upgrade
-waiting. Opening one takes a click.
+AW Desktop is a thin, native shell around the real AW workspace UI. There is no custom dashboard to learn: after
+you sign in, the window loads your workspace exactly as it runs in the browser, with the app handling the parts a
+browser can't.
+
+## Features
+
+| | |
+|---|---|
+| **One sign-in** | Email and password, or **Continue with Google** through your system browser. **Forgot password?** sends a one-time email code. |
+| **Local and cloud in one picker** | **Local** workspaces run on this machine, **Cloud** workspaces are hosted. Switch any time with **Workspace → Switch Workspace…** (⌘⇧W on Mac, Ctrl+Shift+W on Windows). |
+| **Runs a workspace on your machine** | A bundled container engine (Podman) means nothing else to install. Create a local workspace and the app sets it up for you. |
+| **Checks before it creates** | A silent preflight verifies the engine and free disk space. If something is short, you get a plain message with the exact shortfall instead of a half-built workspace. |
+| **Upgrade on your terms** | A local workspace keeps the core it was created with. When a newer one ships, the row offers **Upgrade workspace** after a confirmation, with rollback if anything fails. |
+| **Disk space, handled** | A low-storage notice appears before you hit a wall, and **Settings → About → Grow disk** enlarges the engine disk from the app (macOS). |
+| **Your session stays safe** | Sessions are stored through the OS keychain (Electron `safeStorage`). If the keychain is unavailable, you see a warning and the session lives in memory only. |
+| **Stays current** | Packaged builds update themselves from GitHub Releases. |
 
 ## Install
+
+Get the installer for your platform from the [latest release](https://github.com/fredericowu/aw-desktop/releases/latest).
 
 **Requirements**
 
@@ -50,18 +52,21 @@ waiting. Opening one takes a click.
   (Windows Subsystem for Linux) enabled and the built-in OpenSSH client
   installed. AW Desktop tells you if either is missing and shows how to fix it.
 
-**Steps**
+| Platform | Download | Install |
+|---|---|---|
+| macOS (Apple Silicon) | `AW-Desktop-<version>-arm64.dmg` | Open the `.dmg` and drag **AW Desktop** to **Applications**. |
+| Windows | `AW-Desktop-Setup-<version>.exe` | Run the installer. |
 
-1. Download the installer for your system from the
-   [latest stable release](https://github.com/fredericowu/aw-desktop/releases/latest):
-   a `.dmg` for macOS, or the installer `.exe` for Windows.
-2. Open it and follow the prompts.
-3. Launch **AW Desktop**, sign in or create an account, and create your first
-   workspace.
+> **Unsigned builds.** Until signing credentials are configured for a release, macOS shows an "unidentified
+> developer" warning (right-click, then **Open**) and Windows shows SmartScreen (**More info**, then **Run
+> anyway**). The release notes say which applies to each build. Details are in [Releasing](docs/development.md#releasing-macos--windows).
 
-Creating a workspace needs some free disk space (about 25 GiB on a Mac, 15 GiB
-on Windows). AW Desktop checks this before it starts and tells you plainly if
-anything needs your attention, with a one-click way to free up space.
+## Quick start
+
+1. Open **AW Desktop** and sign in.
+2. Pick a workspace under **Local** or **Cloud** to open it.
+3. To run one on this machine, choose **Local → + Create new workspace**, name it and create it. The first
+   setup downloads the engine image, so allow a few minutes.
 
 ## Get help
 
@@ -70,5 +75,14 @@ message and send them along, or open an issue on this repository.
 
 ## For contributors
 
-Building from source, the release process and engineering notes are in
-[docs/development.md](docs/development.md).
+Building from source, the release process, the e2e harness and the README
+screenshot capture (`e2e/readme-shots.mjs`) are in [docs/development.md](docs/development.md).
+
+Design and internals live in aw-workspace's
+[docs/design](https://github.com/fredericowu/aw-workspace/tree/master/docs/design):
+
+- [Architecture and auth flow](https://github.com/fredericowu/aw-workspace/blob/master/docs/design/aw-desktop-architecture.md)
+- [Upgrading an existing local workspace](https://github.com/fredericowu/aw-workspace/blob/master/docs/design/aw-desktop-workspace-upgrade.md)
+- [Engine disk size and the grow-disk bridge](https://github.com/fredericowu/aw-workspace/blob/master/docs/design/aw-desktop-engine-disk.md)
+- [Install readiness and storage recovery](https://github.com/fredericowu/aw-workspace/blob/master/docs/design/aw-desktop-engine-storage.md)
+- [ADR 0001: managed, bundled engine](https://github.com/fredericowu/aw-workspace/blob/master/docs/design/aw-desktop-adr-0001-managed-bundled-engine.md)
