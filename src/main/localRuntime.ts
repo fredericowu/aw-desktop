@@ -20,7 +20,7 @@ import type { LocalWorkspace } from "./localRegistry";
 import { FLOOR_OVERRIDE_FILE, resolveFloor, type Floor, type StorageReading } from "./enginePreflight";
 
 /** Pinned public tag (v0.165.0: ui_changed push + app_revs, required for live menu updates). Not `latest`: the bundled UI must match the core. */
-export const WORKSPACE_IMAGE = "ghcr.io/fredericowu/aw-workspace:v0.177.0";
+export const WORKSPACE_IMAGE = "ghcr.io/fredericowu/aw-workspace:v0.178.0";
 /** Image every workspace created before per-workspace pinning was seeded from. */
 export const LEGACY_WORKSPACE_IMAGE = "ghcr.io/fredericowu/aw-workspace:v0.158.0";
 // Same pinned digests as aw-remote-host bootstrap/{postgres,redis}/install.sh.
