@@ -1,17 +1,22 @@
 // Captures the README screenshots from the REAL packaged AW Desktop.app against mock-backend.mjs.
 // Usage: NODE_TLS_REJECT_UNAUTHORIZED=0 node readme-shots.mjs <AW Desktop.app> <workdir> <port>
-// Run ONLY on a Mac, with HOME pointed at a scratch dir (no ~/.awd, no local-workspaces.json) and a fresh
-// --user-data-dir: a second instance on the owner's profile stops the owner's engine VM. Never clicks Create.
+// Run ONLY on a Mac. The script creates a fresh scratch HOME (no ~/.awd, no local-workspaces.json) and --user-data-dir under <workdir> on every run: a second instance on the owner's profile stops the owner's engine VM. Never clicks Create.
 import { _electron as electron } from "playwright-core";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 
 const [appPath, work, port] = process.argv.slice(2);
 const shots = join(work, "shots"); mkdirSync(shots, { recursive: true });
+// Fresh scratch HOME and user-data per invocation (as e2e/bannerSmoke/run.mjs does): a reused userdata holds the previous
+// run's session.bin, and bootstrap could then reach real Keychain decryption before the stubs below are installed.
+// Only the screenshot output path (<work>/shots) stays stable.
+const run = mkdtempSync(join(work, "run-"));
+const home = join(run, "home"); const userData = join(run, "userdata");
+for (const d of [home, userData]) mkdirSync(d, { recursive: true });
 const app = await electron.launch({
   executablePath: join(appPath, "Contents/MacOS/AW Desktop"),
-  args: [`--user-data-dir=${join(work, "userdata")}`, "--ignore-certificate-errors"],
-  env: { ...process.env, AW_DESKTOP_APEX: `127.0.0.1.nip.io:${port}`, AW_UPDATER_NO_DOWNLOAD: "1", NODE_TLS_REJECT_UNAUTHORIZED: "0" },
+  args: [`--user-data-dir=${userData}`, "--ignore-certificate-errors"],
+  env: { ...process.env, HOME: home, AW_DESKTOP_APEX: `127.0.0.1.nip.io:${port}`, AW_UPDATER_NO_DOWNLOAD: "1", NODE_TLS_REJECT_UNAUTHORIZED: "0" },
 });
 // Same harness-only stubs as run.mjs: a headless Mac cannot answer the Keychain prompt, and the apex carries a port.
 await app.evaluate(({ session, safeStorage }) => {
