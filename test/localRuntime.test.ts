@@ -370,7 +370,7 @@ describe("engine storage", () => {
   });
   it("reads free and total from the VM's own graph root over machine ssh, reclaimable from system df", async () => {
     const { rt, calls } = storageHarness();
-    expect(await rt.engineStorage("localaaa")).toEqual({ totalBytes: 42254139392, freeBytes: 4394360832, reclaimableBytes: 24297234322 });
+    expect(await rt.engineStorage("localaaa")).toEqual({ totalBytes: 42254139392, freeBytes: 4394360832, reclaimableBytes: 24297234322, usedBytes: null });
     const ssh = calls.find((c) => c.args.includes("ssh"))!;
     expect(ssh.args.slice(0, 3)).toEqual(["machine", "ssh", "aw-localaaa"]);
     expect(ssh.args[3]).toContain("GraphRoot");

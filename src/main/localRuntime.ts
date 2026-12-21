@@ -790,7 +790,7 @@ export class LocalRuntime {
     } catch {
       reclaimableBytes = null;
     }
-    return { totalBytes: df.size, freeBytes, reclaimableBytes };
+    return { totalBytes: df.size, freeBytes, reclaimableBytes, usedBytes: df.used };
   }
 
   /** Engine and API version and whether it runs rootless, for Settings > About. Null fields when it could not say. */

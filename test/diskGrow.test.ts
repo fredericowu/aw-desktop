@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DiskGrower, GROW_UNSUPPORTED_REASON, type DiskGrowDeps } from "../src/main/diskGrow";
+import { DiskGrower, GROW_UNSUPPORTED_REASON, SHRINK_UNSUPPORTED_REASON_BUILD, SHRINK_UNSUPPORTED_REASON_PLATFORM, minDiskGiB, type DiskGrowDeps } from "../src/main/diskGrow";
 import { GrowDiskError } from "../src/main/localRuntime";
 
 const GIB = 1024 ** 3;
@@ -153,5 +153,35 @@ describe("DiskGrower", () => {
     expect((await unknown.g.options("a")).options_gib).toEqual([]);
     const big = make({ read: async () => ({ currentGiB: 200, hostFreeBytes: 900 * GIB }) });
     expect((await big.g.options("a")).options_gib).toEqual([240, 320, 480, 640]);
+  });
+  it("options: adds used_bytes and min_gib, and says this build cannot shrink yet", async () => {
+    const { g } = make({ read: async () => ({ currentGiB: 40, hostFreeBytes: 100 * GIB, usedBytes: 12 * GIB, minGiB: 30 }) });
+    expect(await g.options("a")).toMatchObject({
+      used_bytes: 12 * GIB, min_gib: 30, shrink_supported: false, shrink_unsupported_reason: SHRINK_UNSUPPORTED_REASON_BUILD, shrink_blockers: [], previous_disk: null,
+    });
+  });
+  it("options: used_bytes and min_gib are null when the engine did not answer", async () => {
+    const { g } = make();
+    expect(await g.options("a")).toMatchObject({ used_bytes: null, min_gib: null });
+  });
+  it("options: Windows keeps grow_supported false and gets a plain shrink reason", async () => {
+    const { g } = make({ supported: () => false });
+    const o = await g.options("a");
+    expect(o).toMatchObject({ grow_supported: false, shrink_supported: false, shrink_unsupported_reason: SHRINK_UNSUPPORTED_REASON_PLATFORM, previous_disk: null });
+    expect(o.shrink_unsupported_reason).not.toMatch(/podman/i);
+  });
+  it("options: a build with shrink reports its state, blockers and kept disk", async () => {
+    const previous = { size_gib: 80, bytes_on_host: 9 * GIB };
+    const { g } = make({ shrinkState: async () => ({ supported: false, reason: "no", blockers: ["named volume data"], previous }) });
+    expect(await g.options("a")).toMatchObject({ shrink_supported: false, shrink_unsupported_reason: "no", shrink_blockers: ["named volume data"], previous_disk: previous });
+  });
+  it("options: a failing shrink check is reported as not supported, never thrown", async () => {
+    const { g } = make({ shrinkState: async () => { throw new Error("boom"); } });
+    expect(await g.options("a")).toMatchObject({ shrink_supported: false, grow_supported: true });
+  });
+  it("minDiskGiB rounds used plus floor up to a multiple of 10", () => {
+    expect(minDiskGiB(12 * GIB, 10 * GIB)).toBe(30);
+    expect(minDiskGiB(10 * GIB, 10 * GIB)).toBe(20);
+    expect(minDiskGiB(0, 10 * GIB)).toBe(10);
   });
 });
