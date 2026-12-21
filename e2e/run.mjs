@@ -124,9 +124,37 @@ await page.waitForTimeout(4000);
 const shell = app.windows().find((x) => x.url().includes(".workspace."));
 if (shell) { await snap(shell, "08-shell-window"); rec("workspace opens in shell window", true, shell.url()); }
 else rec("workspace opens in shell window", false, "no shell window; windows=" + app.windows().map((x) => x.url()).join(" | "));
+// Native pop-outs: same-workspace window.open -> hardened OS window; external URL -> system browser only.
+if (shell) {
+  await app.evaluate(({ shell: sh }) => { globalThis.__opened = []; sh.openExternal = async (u) => { globalThis.__opened.push(u); }; });
+  const wsCount = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length);
+  const w0 = await wsCount();
+  await shell.evaluate(() => { window.open("/terminal.html?session=e2e", "aw-terminal-e2e", "popup"); });
+  await page.waitForTimeout(1500);
+  const w1 = await wsCount();
+  rec("popout: same-workspace window.open adds one OS window", w1 === w0 + 1, `${w0}->${w1}`);
+  const child = app.windows().find((x) => x.url().includes("/terminal.html"));
+  if (child) {
+    const prefs = await app.evaluate(({ BrowserWindow }) => { const c = BrowserWindow.getAllWindows().find((b) => b.webContents.getURL().includes("/terminal.html")); const p = c.webContents.getLastWebPreferences(); return { sandbox: p.sandbox, ci: p.contextIsolation, ni: p.nodeIntegration, wv: p.webviewTag, preload: !!p.preload, parent: !!c.getParentWindow() }; });
+    rec("popout: hardened (sandbox, isolation, no node/webview/preload/parent)", prefs.sandbox && prefs.ci && !prefs.ni && !prefs.wv && !prefs.preload && !prefs.parent, JSON.stringify(prefs));
+  } else rec("popout: child window loaded /terminal.html", false, app.windows().map((x) => x.url()).join(" | "));
+  await shell.evaluate(() => { window.open("/terminal.html?session=e2e", "aw-terminal-e2e", "popup"); });
+  await page.waitForTimeout(1200);
+  const w2 = await wsCount();
+  rec("popout: second click on the same named pop-out makes no second window", w2 === w1, `${w1}->${w2}`);
+  await shell.evaluate(() => { window.open("/other.html", "_blank"); window.open("/other.html", "_blank"); });
+  await page.waitForTimeout(1200);
+  const w3 = await wsCount();
+  rec("popout: unnamed _blank opens of one URL are deduped", w3 === w2 + 1, `${w2}->${w3}`);
+  await shell.evaluate(() => { window.open("https://example.com/", "_blank"); });
+  await page.waitForTimeout(800);
+  const w4 = await wsCount();
+  const ext = await app.evaluate(() => globalThis.__opened);
+  rec("popout: external URL adds no window, goes to the system browser", w4 === w3 && ext.includes("https://example.com/"), `${w3}->${w4} ${JSON.stringify(ext)}`);
+}
 await menu("Switch Workspace");
 await page.waitForTimeout(2000);
-rec("Switch Workspace: shell closed, picker shown", !app.windows().some((x) => x.url().includes(".workspace.")) && (await page.locator('[data-testid="local-block"]').isVisible()));
+rec("Switch Workspace: shell closed, picker shown", !app.windows().some((x) => x.url().includes(".workspace.") || x.url().includes("/terminal.html") || x.url().includes("/other.html")) && (await page.locator('[data-testid="local-block"]').isVisible()));
 await snap(page, "09-after-switch-workspace");
 
 // Log out with a HANGING server logout call
