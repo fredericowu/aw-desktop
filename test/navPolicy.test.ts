@@ -35,6 +35,19 @@ describe("isPopoutTarget", () => {
   it.each(local)("local %s -> %s", (u, want) => expect(isPopoutTarget(u, L)).toBe(want));
 });
 
+describe("isPopoutTarget with the LAN fast-path active", () => {
+  // The UI's LAN fast-path (apiBase.js, `<opaque-name>:8443`) only reroutes fetch/WebSocket API traffic. Page URLs, including the
+  // relative /terminal.html a pop-out opens, still resolve against the hosted workspace origin, so a pop-out stays a native window.
+  it("a relative pop-out URL resolves to the hosted origin and is a native pop-out", () => {
+    const page = `https://acme.workspace.${APEX}/`;
+    expect(isPopoutTarget(new URL("/terminal.html?session=1&name=x", page).href)).toBe(true);
+  });
+  it("the LAN API origin itself is not a pop-out target (API only, no pages)", () => {
+    expect(isPopoutTarget("https://0a1b2c3d.lan.example.test:8443/terminal.html")).toBe(false);
+    expect(isPopoutTarget("https://192.168.1.20:8443/terminal.html")).toBe(false);
+  });
+});
+
 describe("isChildNavAllowed", () => {
   it("lets a local app-host child navigate in-app (the shell rule alone would not)", () => {
     expect(isChildNavAllowed("http://kali.app.localhost:4100/vnc", L)).toBe(true);
