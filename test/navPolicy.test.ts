@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { APEX } from "../src/main/config";
-import { isPopoutTarget } from "../src/main/navPolicy";
+import { isChildNavAllowed, isPopoutTarget } from "../src/main/navPolicy";
 
 const L = "http://127.0.0.1:4100";
 
@@ -33,4 +33,16 @@ describe("isPopoutTarget", () => {
     ["https://example.com/", false],
   ];
   it.each(local)("local %s -> %s", (u, want) => expect(isPopoutTarget(u, L)).toBe(want));
+});
+
+describe("isChildNavAllowed", () => {
+  it("lets a local app-host child navigate in-app (the shell rule alone would not)", () => {
+    expect(isChildNavAllowed("http://kali.app.localhost:4100/vnc", L)).toBe(true);
+    expect(isChildNavAllowed("http://127.0.0.1:4100/terminal.html", L)).toBe(true);
+  });
+  it("still sends foreign URLs out", () => {
+    expect(isChildNavAllowed("https://example.com/", L)).toBe(false);
+    expect(isChildNavAllowed("http://kali.app.localhost:4101/", L)).toBe(false);
+    expect(isChildNavAllowed("https://example.com/")).toBe(false);
+  });
 });

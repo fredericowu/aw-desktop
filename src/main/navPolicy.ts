@@ -40,3 +40,8 @@ export function isPopoutTarget(targetUrl: string, localOrigin?: string): boolean
     return false;
   }
 }
+
+/** Pop-out children may navigate wherever they could have been opened, plus what the shell itself may reach. */
+export function isChildNavAllowed(targetUrl: string, localOrigin?: string): boolean {
+  return isAllowedTarget(targetUrl, localOrigin) || isPopoutTarget(targetUrl, localOrigin);
+}

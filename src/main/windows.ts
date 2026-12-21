@@ -1,7 +1,7 @@
 import { BrowserWindow, shell, type WebContents } from "electron";
 import { join } from "node:path";
 import { is } from "./env";
-import { isAllowedTarget, isPopoutTarget } from "./navPolicy";
+import { isAllowedTarget, isChildNavAllowed, isPopoutTarget } from "./navPolicy";
 
 const RENDERER_DEV_URL = process.env["ELECTRON_RENDERER_URL"];
 
@@ -70,9 +70,9 @@ export function createShellWindow(url: string, localOrigin?: string, onPopout?: 
   // child -> the window name / URL it was opened with (dedupe keys).
   const popouts = new Map<BrowserWindow, { name: string; url: string }>();
 
-  const guardNavigation = (wc: WebContents) => {
+  const guardNavigation = (wc: WebContents, allowed: (u: string, o?: string) => boolean) => {
     wc.on("will-navigate", (event, targetUrl) => {
-      if (!isAllowedTarget(targetUrl, localOrigin)) {
+      if (!allowed(targetUrl, localOrigin)) {
         event.preventDefault();
         shell.openExternal(targetUrl);
       }
@@ -103,23 +103,23 @@ export function createShellWindow(url: string, localOrigin?: string, onPopout?: 
     pendingMeta = { name: named ? frameName : "", url: targetUrl };
     return {
       action: "allow" as const,
-      overrideBrowserWindowOptions: { webPreferences: { ...POPOUT_WEB_PREFERENCES } },
+      overrideBrowserWindowOptions: { autoHideMenuBar: true, webPreferences: { ...POPOUT_WEB_PREFERENCES } },
     };
   };
   // Handed from the handler to did-create-window (same tick, same webContents).
   let pendingMeta: { name: string; url: string } = { name: "", url: "" };
 
-  const adopt = (wc: WebContents) => {
-    guardNavigation(wc);
+  const adopt = (wc: WebContents, allowed: (u: string, o?: string) => boolean) => {
+    guardNavigation(wc, allowed);
     wc.setWindowOpenHandler(openHandler);
     wc.on("did-create-window", (child) => {
       popouts.set(child, pendingMeta);
       child.on("closed", () => popouts.delete(child));
-      adopt(child.webContents);
+      adopt(child.webContents, isChildNavAllowed);
       onPopout?.(child);
     });
   };
-  adopt(win.webContents);
+  adopt(win.webContents, isAllowedTarget);
 
   win.on("closed", () => {
     for (const child of [...popouts.keys()]) if (!child.isDestroyed()) child.close();
