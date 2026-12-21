@@ -6,6 +6,33 @@ export const DISK_SIZE_CHOICES_GIB = [80, 120, 160, 240, 320, 480, 640] as const
 /** Shown in Settings when the platform cannot grow the disk. */
 export const GROW_UNSUPPORTED_REASON = "The disk size is not enforced on Windows, so there is nothing to grow here. The workspace can use the free space on this computer.";
 
+/** Shown in Settings when the platform cannot shrink the disk. */
+export const SHRINK_UNSUPPORTED_REASON_PLATFORM = "The disk size is not enforced on Windows, so there is nothing to shrink here. The workspace uses only the space it needs on this computer.";
+/** Shown when this build of the app has no shrink. */
+export const SHRINK_UNSUPPORTED_REASON_BUILD = "Shrinking the disk is not available in this version of AW Desktop.";
+
+const GIB = 1024 ** 3;
+
+/** Smallest disk a shrink may target: the space in use plus the install floor, rounded up to a multiple of 10 GiB. */
+export function minDiskGiB(usedBytes: number, floorBytes: number): number {
+  return Math.ceil((usedBytes + floorBytes) / GIB / 10) * 10;
+}
+
+export interface PreviousDiskInfo {
+  size_gib: number | null;
+  /** What the kept disk occupies on this computer, null when unknown. */
+  bytes_on_host: number | null;
+}
+
+export interface ShrinkState {
+  supported: boolean;
+  /** A plain sentence for the user when not supported. */
+  reason?: string;
+  /** Plain sentences naming what blocks a shrink right now (named volumes, a kept disk, ...). */
+  blockers: string[];
+  previous: PreviousDiskInfo | null;
+}
+
 export type DiskGrowPhase = "checking" | "stopping" | "resizing" | "starting";
 
 export interface DiskGrowStatus {
@@ -26,6 +53,15 @@ export interface DiskGrowOptions {
   /** false where the platform cannot enforce a disk size (Windows/WSL): the UI hides Grow and shows the reason. */
   grow_supported: boolean;
   grow_unsupported_reason?: string;
+  /** Space in use inside the machine, null when the engine did not answer. */
+  used_bytes: number | null;
+  /** Smallest size a shrink may target, null when unknown. */
+  min_gib: number | null;
+  shrink_supported: boolean;
+  shrink_unsupported_reason?: string;
+  shrink_blockers: string[];
+  /** The disk a shrink kept, null when none. */
+  previous_disk: PreviousDiskInfo | null;
 }
 
 /** The runtime and app pieces the grower drives; the real ones are wired in index.ts. */
@@ -36,7 +72,9 @@ export interface DiskGrowDeps {
   /** Start the workspace again. Runs after a failure too, so no outcome leaves the workspace down. */
   restart(id: string): Promise<boolean>;
   /** Read the current size and host free space without a target (for the picker). */
-  read(id: string): Promise<{ currentGiB: number | null; hostFreeBytes: number | null }>;
+  read(id: string): Promise<{ currentGiB: number | null; hostFreeBytes: number | null; usedBytes?: number | null; minGiB?: number | null }>;
+  /** Shrink availability and the kept disk. Absent = this build has no shrink. */
+  shrinkState?(id: string): Promise<ShrinkState>;
   /** Whether this platform can resize the disk at all. Absent = supported. */
   supported?(): boolean;
   /** Claim and release the app-wide setup slot; claim false = another operation runs. */
@@ -58,16 +96,32 @@ export class DiskGrower {
   }
 
   async options(id: string): Promise<DiskGrowOptions> {
+    const read = await this.deps.read(id);
+    const { currentGiB, hostFreeBytes } = read;
+    const facts = { used_bytes: read.usedBytes ?? null, min_gib: read.minGiB ?? null };
     if (this.deps.supported && !this.deps.supported()) {
-      const { currentGiB, hostFreeBytes } = await this.deps.read(id);
-      return { current_gib: currentGiB, host_free_bytes: hostFreeBytes, options_gib: [], max_gib: MAX_DISK_GIB, grow_supported: false, grow_unsupported_reason: GROW_UNSUPPORTED_REASON };
+      return {
+        current_gib: currentGiB, host_free_bytes: hostFreeBytes, options_gib: [], max_gib: MAX_DISK_GIB, grow_supported: false, grow_unsupported_reason: GROW_UNSUPPORTED_REASON,
+        ...facts, shrink_supported: false, shrink_unsupported_reason: SHRINK_UNSUPPORTED_REASON_PLATFORM, shrink_blockers: [], previous_disk: null,
+      };
     }
-    const { currentGiB, hostFreeBytes } = await this.deps.read(id);
     const options =
       currentGiB === null || hostFreeBytes === null
         ? []
         : DISK_SIZE_CHOICES_GIB.filter((g) => g > currentGiB && g <= MAX_DISK_GIB && hostFreeBytes >= (g - currentGiB) * 1024 ** 3 + this.reserveBytes);
-    return { current_gib: currentGiB, host_free_bytes: hostFreeBytes, options_gib: [...options], max_gib: MAX_DISK_GIB, grow_supported: true };
+    let shrink: ShrinkState = { supported: false, reason: SHRINK_UNSUPPORTED_REASON_BUILD, blockers: [], previous: null };
+    if (this.deps.shrinkState) {
+      try {
+        shrink = await this.deps.shrinkState(id);
+      } catch {
+        shrink = { supported: false, reason: "Shrinking could not be checked right now.", blockers: [], previous: null };
+      }
+    }
+    return {
+      current_gib: currentGiB, host_free_bytes: hostFreeBytes, options_gib: [...options], max_gib: MAX_DISK_GIB, grow_supported: true,
+      ...facts, shrink_supported: shrink.supported, ...(shrink.supported || !shrink.reason ? {} : { shrink_unsupported_reason: shrink.reason }),
+      shrink_blockers: shrink.blockers, previous_disk: shrink.previous,
+    };
   }
 
   /**

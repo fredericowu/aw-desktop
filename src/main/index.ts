@@ -15,7 +15,7 @@ import { classifyError, looksLikeEngineText, type ClassifiedError } from "./erro
 import { appendDiagnostic, readDiagnosticTail } from "./diagnostics";
 import { platformFor } from "./enginePlatform";
 import { DISK_GROW_HOST_RESERVE_BYTES, PodmanCommandError, UpgradeFailedError, WORKSPACE_IMAGE, pinnedImage, upgradeAvailable } from "./localRuntime";
-import { DiskGrower } from "./diskGrow";
+import { DiskGrower, minDiskGiB } from "./diskGrow";
 import { WINDOWS_VM, hostFacts, vmFactsFromInspect, type VmFacts } from "./aboutFacts";
 import { readFileSync } from "node:fs";
 import { LocalWorkspaces, cachedIdentityPublicKey, identityPublicKey } from "./localWorkspaces";
@@ -444,7 +444,17 @@ const diskGrower = new DiskGrower(
       } catch {
         currentGiB = null;
       }
-      return { currentGiB, hostFreeBytes: local.runtime.hostFreeFor(id) };
+      let usedBytes: number | null = null;
+      let minGiB: number | null = null;
+      try {
+        // The machine is down while a resize runs: asking it would only stall every status poll.
+        if (diskGrower.current(id).state === "running") throw new Error("resize running");
+        usedBytes = (await local.runtime.engineStorage(id)).usedBytes ?? null;
+        if (usedBytes !== null) minGiB = minDiskGiB(usedBytes, local.runtime.engineFloor(id).bytes);
+      } catch {
+        usedBytes = null;
+      }
+      return { currentGiB, hostFreeBytes: local.runtime.hostFreeFor(id), usedBytes, minGiB };
     },
     supported: () => local.runtime.canGrowDisk(),
     claim: () => setupSlot.claim(),

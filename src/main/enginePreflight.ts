@@ -39,6 +39,8 @@ export interface StorageReading {
   freeBytes: number;
   /** What the engine itself reports as reclaimable image space, null when it could not say. An upper bound for display only. */
   reclaimableBytes: number | null;
+  /** Space in use inside the engine's store (`df` used), null when the engine did not say. */
+  usedBytes?: number | null;
 }
 
 export interface EngineProbe {
