@@ -774,9 +774,26 @@ export class LocalRuntime {
     for (const sock of [`${n}-gvproxy.sock`, `${n}-api.sock`, `${n}.sock`]) this.fs.rmrf(join(p.tmp, "podman", sock));
     const patched = await this.patchDistroBootstrap(id);
     await this.machineCmd(id, ["machine", "start", machineName(id)], 300_000);
+    await this.fillGuestDisk(id);
     // The bootstrap runs systemd in the plain cgroup if the move fails (the workspace still starts, by design), so say so.
     if (this.plat.distroBootstrap && !(await this.engineHasControllers(id))) {
       console.warn(`[localRuntime] ${machineName(id)}: engine has no memory/pids control after start (bootstrap patched: ${patched}); container limits will not be enforced`);
+    }
+  }
+  /**
+   * `machine set --disk-size` grows the image only: CoreOS extends the root partition on FIRST boot, never again, so after a grow
+   * the guest keeps its old size (measured on podman 6.0.2 / libkrun: vda 60G, vda4 and XFS still 39.5G). Extend the partition
+   * and the filesystem under /var. Idempotent (a no-op when full), best-effort: a failure here never stops the workspace.
+   */
+  async fillGuestDisk(id: string): Promise<void> {
+    if (!this.canGrowDisk()) return;
+    const script =
+      'src=$(findmnt -no SOURCE /var | sed "s/\\[.*//"); disk=${src%%[0-9]*}; part=${src##*[!0-9]}; ' +
+      'sudo growpart "$disk" "$part" >/dev/null 2>&1; sudo xfs_growfs /var >/dev/null 2>&1; true';
+    try {
+      await this.machineSsh(id, script, 60_000);
+    } catch (err) {
+      console.warn(`[localRuntime] ${machineName(id)}: could not extend the guest filesystem to the disk size: ${String(err)}`);
     }
   }
   async machineStop(id: string): Promise<void> {

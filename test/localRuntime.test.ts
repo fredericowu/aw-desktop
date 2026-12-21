@@ -81,7 +81,14 @@ describe("machineStart stale sockets", () => {
       "rm /tmp/aw-localaaa/podman/aw-localaaa-api.sock",
       "rm /tmp/aw-localaaa/podman/aw-localaaa.sock",
       "machine start aw-localaaa",
+      expect.stringMatching(/^machine ssh aw-localaaa .*growpart.*xfs_growfs \/var/),
     ]);
+  });
+
+  it("a failing guest-disk extension never stops the start", async () => {
+    const fs: FsOps = { mkdirp() {}, writeFile() {}, readFile: () => null, isEmptyDir: () => true, rename() {}, listDir: () => [], exists: () => false, rmrf() {} };
+    const rt = new LocalRuntime({ ...cfg, tmpRoot: "/tmp" }, { fs, run: async (_c, args) => (args.includes("ssh") ? { code: 255, stdout: "", stderr: "ssh down" } : ok()) });
+    await expect(rt.machineStart("localaaa")).resolves.toBeUndefined();
   });
 });
 
