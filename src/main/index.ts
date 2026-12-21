@@ -461,7 +461,7 @@ const diskGrower = new DiskGrower(
       try {
         // The machine is down while a resize runs: asking it would only stall every status poll.
         if (light) throw new Error("not needed");
-        usedBytes = (await local.runtime.engineStorage(id)).usedBytes ?? null;
+        usedBytes = await local.runtime.engineUsedBytes(id);
         if (usedBytes !== null) minGiB = minDiskGiB(usedBytes, local.runtime.engineFloor(id).bytes);
       } catch {
         usedBytes = null;

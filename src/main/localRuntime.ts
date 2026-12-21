@@ -842,6 +842,14 @@ export class LocalRuntime {
     return { totalBytes: df.size, freeBytes, reclaimableBytes, usedBytes: df.used };
   }
 
+  /** Bytes the engine's store uses, for the disk size floor. Only the `df`, and only when the machine is up and
+   * answers within a few seconds: Settings reads this on every open, so a stopped or wedged machine must not stall it. */
+  async engineUsedBytes(id: string): Promise<number | null> {
+    if (!(await this.machineRunning(id))) return null;
+    const script = 'df -B1 --output=size,avail,used "$(podman info --format "{{.Store.GraphRoot}}")" | tail -1';
+    return parseDfBytes((await this.machineSsh(id, script, 8_000)).stdout)?.used ?? null;
+  }
+
   /** Engine and API version and whether it runs rootless, for Settings > About. Null fields when it could not say. */
   async engineFacts(id: string): Promise<{ version: string | null; apiVersion: string | null; rootless: boolean | null }> {
     try {
