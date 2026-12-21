@@ -63,6 +63,21 @@ try {
   await rt.start(ws, { onStep: (s) => log("step " + s) });
   must((await rt.currentDiskGiB(id)) === 40, "restore returned to 40 GiB");
   for (const [f, v] of Object.entries(markers)) must(readFileSync(f, "utf8") === v, `marker intact after restore: ${f}`);
+  // GROW: 40 -> 60 on the same machine, then the guest must see the new size after the normal restart.
+  const guestGiB = () => {
+    const out = execFileSync(podman, ["machine", "ssh", machineName(id), "df -B1 --output=size /var | tail -1"], { env: podmanEnv(cfg, id), encoding: "utf8" });
+    return Number(out.trim()) / 1024 ** 3;
+  };
+  const guestBefore = guestGiB();
+  log(`guest /var before grow: ${guestBefore.toFixed(1)} GiB`);
+  await rt.growDisk(id, 60);
+  await rt.start(ws, { onStep: (s) => log("step " + s) });
+  must((await rt.currentDiskGiB(id)) === 60, "machine is 60 GiB after grow");
+  const guestAfter = guestGiB();
+  log(`guest /var after grow: ${guestAfter.toFixed(1)} GiB`);
+  must(guestAfter > guestBefore + 15, "guest sees the grown filesystem");
+  for (const [f, v] of Object.entries(markers)) must(readFileSync(f, "utf8") === v, `marker intact after grow: ${f}`);
+  log("GROW_REAL_RUN_PASSED");
   await rt.stop(id);
   rt.deletePreviousDisk(id);
   must(!existsSync(`${p.home}.prev`), "previous disk deleted");
