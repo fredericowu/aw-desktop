@@ -337,6 +337,16 @@ describe("previous disk: restore and delete", () => {
     expect(s.rt.previousDisk(ID)).toBeNull();
   });
 
+  it("delete is refused while the shrink is not committed: home.prev is the rollback target", async () => {
+    const s = sim();
+    await s.rt.shrinkDisk(ID, 30, CORE); // phase stays "renamed" until commitShrink
+    expect(journal(s)).toMatchObject({ phase: "renamed" });
+    expect(s.rt.previousDisk(ID)).toBeNull();
+    expect(() => s.rt.deletePreviousDisk(ID)).toThrow(GrowDiskError);
+    expect(s.fs.exists(PREV)).toBe(true);
+    expect(journal(s)).not.toBeNull();
+  });
+
   it("delete with nothing kept is refused", () => {
     const s = sim();
     expect(() => s.rt.deletePreviousDisk(ID)).toThrow(GrowDiskError);
@@ -362,6 +372,24 @@ describe("previous disk: restore and delete", () => {
     expect(s.machine(PREV)).toMatchObject({ disk: homeDisk === 30 ? 40 : 30 });
     expect(s.entries.has(SWAP)).toBe(false);
     expect(journal(s)).toMatchObject({ phase: "committed", target_gib: homeDisk, previous_gib: homeDisk === 30 ? 40 : 30 });
+  });
+
+  it("a swapping journal stays as it is when the disk size cannot be read", async () => {
+    const s = await shrunk();
+    const jj = journal(s);
+    s.entries.set(JOURNAL, JSON.stringify({ ...jj, phase: "swapping", after: { target_gib: jj.previous_gib, previous_gib: jj.target_gib } }));
+    s.putMachine(HOME, { ...s.machine(HOME)!, disk: undefined as unknown as number }); // inspect answers without a DiskSize
+    await s.rt.recoverResize(ID);
+    expect(journal(s)).toMatchObject({ phase: "swapping" });
+  });
+
+  it("an unreadable journal with a kept disk says so in the shrink state, and offers no delete", async () => {
+    const s = sim({ files: { [JOURNAL]: "{garbage" } });
+    s.fs.rename(HOME, PREV);
+    const st = await s.rt.shrinkState(ID);
+    expect(st.previous).toBeNull();
+    expect(st.blockers.join(" ")).toMatch(/unreadable/);
+    expect(() => s.rt.deletePreviousDisk(ID)).toThrow(GrowDiskError);
   });
 });
 

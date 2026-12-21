@@ -272,7 +272,7 @@ describe("DiskGrower shrink and previous disk", () => {
     expect(g.current("a")).toMatchObject({ state: "done", operation: "restore" });
     expect((await g.startPrevious("a", "delete")).status).toBe(202);
     await settle();
-    expect(log).toEqual(["restore", "restart", "delete", "restart"]);
+    expect(log).toEqual(["restore", "restart", "delete"]);
     expect(mlog.filter((x) => x === "release")).toHaveLength(2);
   });
   it("a failed restore still restarts and says so", async () => {

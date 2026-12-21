@@ -1008,9 +1008,11 @@ export class LocalRuntime {
     let sizeGiB: number | null = null;
     try {
       const j = this.readResizeJournal(id);
-      if (j?.phase === "committed") sizeGiB = j.previous_gib;
+      // Mid-shrink or mid-swap, `home.prev` is the machine recoverResize rolls back to, not a kept disk.
+      if (j && j.phase !== "committed") return null;
+      if (j) sizeGiB = j.previous_gib;
     } catch {
-      sizeGiB = null;
+      return null;
     }
     return { size_gib: sizeGiB, bytes_on_host: null };
   }
@@ -1020,6 +1022,11 @@ export class LocalRuntime {
     const previous = this.previousDisk(id);
     if (!this.canGrowDisk()) return { supported: false, blockers: [], previous };
     const blockers: string[] = [];
+    try {
+      this.readResizeJournal(id); // throws when unreadable: say so, instead of a silent "no previous disk"
+    } catch {
+      return { supported: false, reason: "Shrinking is not available right now.", blockers: ["The record of the last disk change is unreadable, so the kept disk cannot be restored or deleted from here. Contact support before changing it."], previous };
+    }
     try {
       if (previous) blockers.push("A previous disk is kept. Delete it or restore it first.");
       if (this.readResizeJournal(id) && !previous) blockers.push("A disk change is unfinished. Start the workspace to finish it.");
@@ -1225,7 +1232,7 @@ export class LocalRuntime {
   /** Delete the kept disk. Only ever removes `<homes>/<id>/home.prev`, after the containment check of ownedDirs. */
   deletePreviousDisk(id: string): void {
     const rp = this.resizePaths(id);
-    if (!this.fs.exists(rp.prev)) throw new GrowDiskError("previous_missing", "There is no previous disk to delete.");
+    if (!this.fs.exists(rp.prev) || !this.previousDisk(id)) throw new GrowDiskError("previous_missing", "There is no previous disk to delete.");
     const rel = relative(this.cfg.homesRoot, rp.prev);
     if (!rel || rel.startsWith("..") || isAbsolute(rel) || basename(rp.prev) !== "home.prev") throw new Error(`refusing to remove ${rp.prev}`);
     this.fs.rmrf(rp.prev);
@@ -1248,7 +1255,9 @@ export class LocalRuntime {
     }
     if (!j) return;
     if (j.phase === "swapping" && j.after) {
-      const done = (await this.currentDiskGiB(id)) === j.after.target_gib;
+      const now = await this.currentDiskGiB(id);
+      if (now === null) return; // cannot tell which side of the swap finished: keep the journal and decide on the next start
+      const done = now === j.after.target_gib;
       const sizes = done ? j.after : { target_gib: j.target_gib, previous_gib: j.previous_gib };
       this.writeResizeJournal(id, { ...j, phase: "committed", target_gib: sizes.target_gib, previous_gib: sizes.previous_gib, after: undefined });
       return;
