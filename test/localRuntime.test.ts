@@ -233,7 +233,7 @@ describe("start sequence", () => {
     const calls: string[][] = [];
     let t = 0;
     const rt = new LocalRuntime(cfg, {
-      fs: { mkdirp() {}, writeFile() {}, readFile: (p: string) => (p.endsWith("upgrade.json") ? null : "pw"), isEmptyDir: () => false, rename() {}, listDir: () => [], exists: () => false, rmrf() {} },
+      fs: { mkdirp() {}, writeFile() {}, readFile: (p: string) => ((p.endsWith("upgrade.json") || p.endsWith("resize.json")) ? null : "pw"), isEmptyDir: () => false, rename() {}, listDir: () => [], exists: () => false, rmrf() {} },
       sleep: async () => void (t += 1000),
       now: () => t,
       httpStatus: async () => 0,
@@ -390,6 +390,15 @@ describe("engine storage", () => {
   it("a failing system df leaves reclaimable null instead of failing the reading", async () => {
     const { rt } = storageHarness((a) => (a.join(" ").includes("system df") ? { code: 125, stdout: "", stderr: "boom" } : undefined));
     expect((await rt.engineStorage("localaaa")).reclaimableBytes).toBeNull();
+  });
+  it("engineUsedBytes runs only the df, and never touches a machine that is not running", async () => {
+    const up = (a: string[]) => (a.includes("list") ? ok("aw-localaaa true\n") : a.includes("ssh") ? ok("100 50 9\n") : undefined);
+    const { rt, calls } = storageHarness(up);
+    expect(await rt.engineUsedBytes("localaaa")).toBe(9);
+    expect(calls.some((c) => c.args.join(" ").includes("system df"))).toBe(false);
+    const down = storageHarness((a) => (a.includes("list") ? ok("aw-localaaa false\n") : undefined));
+    expect(await down.rt.engineUsedBytes("localaaa")).toBeNull();
+    expect(down.calls.some((c) => c.args.includes("ssh"))).toBe(false);
   });
   it("engine and API version and rootless come from `info --format json`", async () => {
     const { rt } = storageHarness((a) => (a.includes("info") ? ok('{"version":{"Version":"6.0.2","APIVersion":"6.0.2"},"host":{"security":{"rootless":true}}}') : undefined));

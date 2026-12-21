@@ -174,3 +174,9 @@ Starts an already-registered local workspace with the real `LocalRuntime` and th
 a given app copy (`AW_DESKTOP_ENGINE_DIR=<app>/Contents/Resources/engine`), using the workspace's
 real `~/.awd` and `~/aw-workspaces`. It never touches the host's own podman machine or `:9030`. Use
 it to prove a VM created by an older engine still starts with the bundled one.
+
+## Disk shrink (real machine)
+
+`e2e/diskShrink/drive.ts` drives `LocalRuntime` directly in throwaway roots (see its header for the bundle and run commands):
+create at 40 GiB, write a marker in each host bind, shrink to the minimum, assert the markers are byte-identical, the new size and
+`home.prev`, then restore and delete. macOS only. Never run it while another AW Desktop instance is open, and never point it at `~/.awd`.

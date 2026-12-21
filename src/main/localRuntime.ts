@@ -15,7 +15,7 @@ import { darwinPlatform, type EnginePlatform } from "./enginePlatform";
 import { get as httpGet } from "node:http";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
-import { dirname, join, posix, relative, isAbsolute } from "node:path";
+import { basename, dirname, join, posix, relative, isAbsolute } from "node:path";
 import type { LocalWorkspace } from "./localRegistry";
 import { FLOOR_OVERRIDE_FILE, resolveFloor, type Floor, type StorageReading } from "./enginePreflight";
 
@@ -333,7 +333,54 @@ export const MAX_DISK_GIB = 2048;
 /** Free space the host keeps beyond the growth itself, so a full guest disk never leaves the Mac without room. */
 export const DISK_GROW_HOST_RESERVE_BYTES = 10 * GIB;
 
-export type GrowDiskCode = "unsupported" | "invalid_size" | "unknown_current" | "not_larger" | "host_space_unknown" | "host_space" | "set_failed" | "verify_failed";
+export type GrowDiskCode =
+  | "unsupported" | "invalid_size" | "unknown_current" | "not_larger" | "host_space_unknown" | "host_space" | "set_failed" | "verify_failed"
+  // shrink and previous disk
+  | "not_smaller" | "below_min" | "engine_unreachable" | "storage_unknown" | "named_volumes" | "previous_exists" | "previous_missing"
+  | "upgrade_in_progress" | "resize_pending" | "registry_unreachable" | "images_missing" | "check_failed" | "shrink_failed";
+
+/** Smallest disk a shrink may target: the space in use plus the install floor, rounded up to a multiple of 10 GiB. */
+export function minDiskGiB(usedBytes: number, floorBytes: number): number {
+  return Math.ceil((usedBytes + floorBytes) / GIB / 10) * 10;
+}
+
+type ResizePhase = "begin" | "renamed" | "committed" | "swapping";
+/** Persisted before the first rename of a shrink or a restore, so a crash at any point ends on the old or the new machine. */
+interface ResizeJournal {
+  v: 1;
+  phase: ResizePhase;
+  /** Size of the disk now in `home` (committed) or being built (begin, renamed). */
+  target_gib: number;
+  /** Size of the disk kept in `home.prev` once committed. */
+  previous_gib: number;
+  cpus: number;
+  memory_mib: number;
+  /** Image archive file names inside the workspace's home root; removed on commit and on rollback. */
+  tars: string[];
+  /** swapping only: the sizes once the swap is done, to tell "not started" from "done" when the swap dir is gone. */
+  after?: { target_gib: number; previous_gib: number };
+}
+const RESIZE_PHASES: ResizePhase[] = ["begin", "renamed", "committed", "swapping"];
+const RESIZE_TARS = ["images.tar", "images-0.tar", "images-1.tar", "images-2.tar"];
+
+/** CPUs and memory (MiB) from `podman machine inspect`, null when absent. */
+export function parseMachineResources(stdout: string): { cpus: number; memoryMiB: number } | null {
+  try {
+    const r = (JSON.parse(stdout) as Array<{ Resources?: { CPUs?: unknown; Memory?: unknown } }>)?.[0]?.Resources;
+    const cpus = r?.CPUs;
+    const mem = r?.Memory;
+    return typeof cpus === "number" && cpus > 0 && typeof mem === "number" && mem > 0 ? { cpus, memoryMiB: mem } : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface ShrinkReading {
+  supported: boolean;
+  reason?: string;
+  blockers: string[];
+  previous: { size_gib: number | null; bytes_on_host: number | null } | null;
+}
 
 /** A refusal or failure of a disk grow; `message` is shown to the user as is. */
 export class GrowDiskError extends Error {
@@ -456,8 +503,8 @@ export function containersConf(cfg: RuntimeConfig): string {
 
 // ---- pure argument builders (no connection prefix; LocalRuntime adds it) ----
 
-export function machineInitArgs(cfg: RuntimeConfig, id: string): string[] {
-  const m = cfg.machine ?? {};
+export function machineInitArgs(cfg: RuntimeConfig, id: string, sizing?: { cpus?: number; memoryMiB?: number; diskGiB?: number }): string[] {
+  const m = { ...(cfg.machine ?? {}), ...(sizing ?? {}) };
   const p = workspacePaths(cfg, id);
   return [
     "machine", "init", machineName(id),
@@ -561,6 +608,8 @@ export class LocalRuntime {
   /** Workspaces already restarted once in this process to pick up the cgroup patch. */
   private readonly controllerRestarted = new Set<string>();
   private readonly fs: FsOps;
+  /** Workspaces whose shrink or restore THIS process is running: start() must not 'recover' those. */
+  private readonly activeResize = new Set<string>();
   private readonly status: (url: string) => Promise<number>;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly secret: () => string;
@@ -679,9 +728,9 @@ export class LocalRuntime {
       return n?.replace(/\*$/, "") === machineName(id) && running === "true";
     });
   }
-  async machineInit(id: string): Promise<void> {
+  async machineInit(id: string, sizing?: { cpus?: number; memoryMiB?: number; diskGiB?: number }): Promise<void> {
     this.prepare(id);
-    await this.machineCmd(id, machineInitArgs(this.cfg, id), 600_000);
+    await this.machineCmd(id, machineInitArgs(this.cfg, id, sizing), 600_000);
   }
   /** Name of the WSL distro podman created for this workspace's machine. */
   private distroName(id: string): string {
@@ -791,6 +840,14 @@ export class LocalRuntime {
       reclaimableBytes = null;
     }
     return { totalBytes: df.size, freeBytes, reclaimableBytes, usedBytes: df.used };
+  }
+
+  /** Bytes the engine's store uses, for the disk size floor. Only the `df`, and only when the machine is up and
+   * answers within a few seconds: Settings reads this on every open, so a stopped or wedged machine must not stall it. */
+  async engineUsedBytes(id: string): Promise<number | null> {
+    if (!(await this.machineRunning(id))) return null;
+    const script = 'df -B1 --output=size,avail,used "$(podman info --format "{{.Store.GraphRoot}}")" | tail -1';
+    return parseDfBytes((await this.machineSsh(id, script, 8_000)).stdout)?.used ?? null;
   }
 
   /** Engine and API version and whether it runs rootless, for Settings > About. Null fields when it could not say. */
@@ -908,6 +965,296 @@ export class LocalRuntime {
       throw new GrowDiskError("verify_failed", `The disk size reads ${now ?? "unknown"} GiB after resizing, not ${targetGiB} GiB.`);
     }
     return { previousGiB: currentGiB, newGiB: now };
+  }
+
+
+  // ---- shrinking the VM disk by rebuilding it beside the old one (card 43d5bf3b) ----
+  private resizePaths(id: string): { root: string; home: string; prev: string; swap: string; journal: string } {
+    this.ownedDirs(id); // validates the id and that every owned dir sits inside its root
+    const home = workspacePaths(this.cfg, id).home;
+    const root = dirname(home);
+    return { root, home, prev: `${home}.prev`, swap: `${home}.swap`, journal: join(root, "resize.json") };
+  }
+  /** No journal = nothing in flight. One that exists but cannot be read is NOT "none": the start is refused instead of guessing. */
+  private readResizeJournal(id: string): ResizeJournal | null {
+    const file = this.resizePaths(id).journal;
+    const raw = this.fs.readFile(file);
+    if (raw === null) return null;
+    try {
+      const j = JSON.parse(raw) as ResizeJournal;
+      if (j && j.v === 1 && RESIZE_PHASES.includes(j.phase) && Number.isFinite(j.target_gib) && Number.isFinite(j.previous_gib) && Array.isArray(j.tars)) return j;
+    } catch {
+      // fall through
+    }
+    throw new Error(`resize journal ${file} is unreadable; refusing to guess the workspace state`);
+  }
+  /** Write-then-rename, like the upgrade journal. */
+  private writeResizeJournal(id: string, j: ResizeJournal): void {
+    const file = this.resizePaths(id).journal;
+    this.fs.writeFile(`${file}.tmp`, JSON.stringify(j));
+    this.fs.rename(`${file}.tmp`, file);
+  }
+  private cleanupResizeFiles(id: string): void {
+    const rp = this.resizePaths(id);
+    for (const t of RESIZE_TARS) this.fs.rmrf(join(rp.root, t));
+    this.fs.rmrf(rp.journal);
+    this.fs.rmrf(`${rp.journal}.tmp`);
+  }
+
+  /** The disk a shrink kept, or null. A `home.prev` with no journal (hand-made, half-deleted) still counts, size unknown. */
+  previousDisk(id: string): { size_gib: number | null; bytes_on_host: number | null } | null {
+    const rp = this.resizePaths(id);
+    if (!this.fs.exists(rp.prev)) return null;
+    let sizeGiB: number | null = null;
+    try {
+      const j = this.readResizeJournal(id);
+      if (j?.phase === "committed") sizeGiB = j.previous_gib;
+    } catch {
+      sizeGiB = null;
+    }
+    return { size_gib: sizeGiB, bytes_on_host: null };
+  }
+
+  /** What Settings shows about shrinking: whether it is on offer, what blocks it (plain sentences) and the kept disk. Cheap reads only. */
+  async shrinkState(id: string): Promise<ShrinkReading> {
+    const previous = this.previousDisk(id);
+    if (!this.canGrowDisk()) return { supported: false, blockers: [], previous };
+    const blockers: string[] = [];
+    try {
+      if (previous) blockers.push("A previous disk is kept. Delete it or restore it first.");
+      if (this.readResizeJournal(id) && !previous) blockers.push("A disk change is unfinished. Start the workspace to finish it.");
+      if (this.readJournal(workspacePaths(this.cfg, id))) blockers.push("A workspace upgrade is unfinished.");
+      if (!(await this.engineAnswers(id))) blockers.push("The workspace engine is not answering. Start the workspace first.");
+      else blockers.push(...(await this.namedVolumes(id)).map((v) => `The volume "${v}" would be lost by a shrink.`));
+    } catch {
+      blockers.push("Shrinking could not be checked right now.");
+    }
+    return blockers.length ? { supported: false, reason: "Shrinking is not available right now.", blockers, previous } : { supported: true, blockers, previous };
+  }
+
+  private async namedVolumes(id: string): Promise<string[]> {
+    return (await this.pm(id, ["volume", "ls", "--format", "{{.Name}}"], 30_000)).stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+  }
+
+  /**
+   * Check that shrinking this workspace's VM disk to `targetGiB` is allowed. Pure reads; any read that fails refuses (never a guess).
+   * Refuses when: the platform cannot resize, the engine does not answer, the target is not smaller or is under the minimum
+   * (space in use + install floor, up to 10 GiB), a named volume exists (named), a previous disk is already kept, an upgrade or
+   * an earlier resize is unfinished, the registry cannot be reached (the images are downloaded again), or the host cannot hold both disks.
+   */
+  async planDiskShrink(id: string, targetGiB: number): Promise<{ currentGiB: number; usedBytes: number; hostFreeBytes: number }> {
+    const refuse = (code: GrowDiskCode, msg: string) => new GrowDiskError(code, msg);
+    try {
+      if (!this.canGrowDisk()) throw refuse("unsupported", "Shrinking the disk is not available on this platform.");
+      if (!Number.isInteger(targetGiB) || targetGiB <= 0) throw refuse("invalid_size", "Pick a whole number of GiB.");
+      const currentGiB = await this.currentDiskGiB(id);
+      if (currentGiB === null) throw refuse("unknown_current", "Could not read the current disk size, so nothing was changed.");
+      if (targetGiB >= currentGiB) throw refuse("not_smaller", `The disk is ${currentGiB} GiB. Choose a smaller size.`);
+      if (!(await this.engineAnswers(id))) throw refuse("engine_unreachable", "The workspace engine is not answering, so the space in use cannot be read. Start the workspace and try again.");
+      const storage = await this.engineStorage(id);
+      if (storage.usedBytes === null || storage.usedBytes === undefined) throw refuse("storage_unknown", "Could not read the space in use, so nothing was changed.");
+      const minGiB = minDiskGiB(storage.usedBytes, this.engineFloor(id).bytes);
+      if (targetGiB < minGiB) throw refuse("below_min", `The workspace needs at least ${minGiB} GiB (space in use plus room to install apps). Choose ${minGiB} GiB or more.`);
+      const volumes = await this.namedVolumes(id);
+      if (volumes.length > 0) throw refuse("named_volumes", `A shrink would lose the data in ${volumes.length === 1 ? "this volume" : "these volumes"}: ${volumes.join(", ")}. Nothing was changed.`);
+      const rp = this.resizePaths(id);
+      if (this.fs.exists(rp.prev)) throw refuse("previous_exists", "A previous disk is already kept. Delete it or restore it first.");
+      if (this.readResizeJournal(id)) throw refuse("resize_pending", "A disk change is unfinished. Start the workspace to finish it first.");
+      if (this.readJournal(workspacePaths(this.cfg, id))) throw refuse("upgrade_in_progress", "A workspace upgrade is unfinished. Finish it first.");
+      if (!(await this.testPull(id))) throw refuse("registry_unreachable", "The image registry cannot be reached, and a shrink downloads the app images again. Check the connection and try again.");
+      const hostFreeBytes = this.hostFree(rp.home);
+      if (hostFreeBytes === null) throw refuse("host_space_unknown", "Could not read the free space on this computer, so nothing was changed.");
+      const need = storage.usedBytes + DISK_GROW_HOST_RESERVE_BYTES;
+      if (hostFreeBytes < need) {
+        throw refuse("host_space", `Not enough free space on this computer: both disks exist during a shrink, so about ${Math.ceil(need / GIB)} GiB must be free and ${Math.floor(hostFreeBytes / GIB)} GiB is free.`);
+      }
+      return { currentGiB, usedBytes: storage.usedBytes, hostFreeBytes };
+    } catch (err) {
+      if (err instanceof GrowDiskError) throw err;
+      throw new GrowDiskError("check_failed", "The disk could not be checked, so nothing was changed.", err);
+    }
+  }
+
+  /** Save the three base images to archives under the workspace's home root: one archive, else one per image. */
+  private async saveImages(id: string, images: string[], root: string): Promise<string[]> {
+    const one = join(root, "images.tar");
+    const multi = await this.raw(id, ["--connection", machineName(id), "save", "--multi-image-archive", "-o", one, ...images], 900_000);
+    if (multi.code === 0) return [one];
+    this.fs.rmrf(one);
+    const tars: string[] = [];
+    for (let i = 0; i < images.length; i++) {
+      const t = join(root, `images-${i}.tar`);
+      await this.pm(id, ["save", "-o", t, images[i]!], 900_000);
+      tars.push(t);
+    }
+    return tars;
+  }
+
+  /**
+   * Shrink ONE workspace's VM disk by building a smaller machine beside the old one. Everything the workspace owns (Postgres,
+   * Redis, the workspace tree, home) is a host bind that the new machine mounts again, so no data is copied. Order: check, save the
+   * three base images, stop, journal, rename `home` to `home.prev` (the old machine lives entirely under it), init a machine at
+   * the target size with the old CPU and RAM, start it, load the images. Any failure after the rename puts the old machine back.
+   * The caller then runs the normal restart and calls `commitShrink` once the workspace is healthy (or `rollbackShrink`).
+   */
+  async shrinkDisk(id: string, targetGiB: number, image: string): Promise<{ previousGiB: number; newGiB: number }> {
+    const plan = await this.planDiskShrink(id, targetGiB);
+    const res = parseMachineResources(await this.machineInspect(id));
+    if (!res) throw new GrowDiskError("check_failed", "Could not read the machine's CPU and memory, so nothing was changed.");
+    const images = [POSTGRES_IMAGE, REDIS_IMAGE, image];
+    for (const img of images) {
+      if (!(await this.exists(id, ["image", "exists", img]))) throw new GrowDiskError("images_missing", "An image the workspace needs is not on its disk, so nothing was changed.");
+    }
+    const rp = this.resizePaths(id);
+    const journal: ResizeJournal = { v: 1, phase: "begin", target_gib: targetGiB, previous_gib: plan.currentGiB, cpus: res.cpus, memory_mib: res.memoryMiB, tars: RESIZE_TARS };
+    this.activeResize.add(id);
+    let renamed = false;
+    try {
+      this.writeResizeJournal(id, journal);
+      const tars = await this.saveImages(id, images, rp.root);
+      await this.stop(id);
+      this.fs.rename(rp.home, rp.prev);
+      renamed = true;
+      this.writeResizeJournal(id, { ...journal, phase: "renamed" });
+      await this.machineInit(id, { cpus: res.cpus, memoryMiB: res.memoryMiB, diskGiB: targetGiB });
+      await this.machineStart(id);
+      for (const t of tars) await this.pm(id, ["load", "-i", t], 900_000);
+      return { previousGiB: plan.currentGiB, newGiB: targetGiB };
+    } catch (err) {
+      try {
+        await this.undoResize(id, renamed);
+      } catch (undoErr) {
+        throw new GrowDiskError("shrink_failed", "The disk could not be shrunk and the previous disk could not be put back automatically. Start the workspace again to finish undoing it.", undoErr);
+      } finally {
+        this.activeResize.delete(id);
+      }
+      if (err instanceof GrowDiskError) throw err;
+      throw new GrowDiskError("shrink_failed", "The disk could not be shrunk. The previous disk is back and the workspace will be started again.", err);
+    }
+  }
+
+  /** Put the old machine back: remove the new one and its home, rename `home.prev` home, drop the archives and the journal. Idempotent. */
+  private async undoResize(id: string, _renamedHint?: boolean): Promise<void> {
+    const rp = this.resizePaths(id);
+    if (this.fs.exists(rp.prev)) {
+      // The new machine (if it got that far) lives under `home`; stop and remove it before deleting, so no VM process keeps its disk open.
+      try {
+        if (this.fs.exists(rp.home) && (await this.machineExists(id))) await this.machineRemove(id);
+      } catch {
+        // rm --force of a half-built machine can fail; the directory removal below is what counts
+      }
+      this.fs.rmrf(rp.home);
+      this.fs.rename(rp.prev, rp.home);
+    }
+    this.cleanupResizeFiles(id);
+  }
+
+  /** Public rollback for the caller whose restart failed after a good shrink. */
+  async rollbackShrink(id: string): Promise<void> {
+    try {
+      await this.undoResize(id);
+      try {
+        await this.machineStop(id);
+      } catch {
+        // the old machine is stopped already
+      }
+    } finally {
+      this.activeResize.delete(id);
+    }
+  }
+
+  /** The workspace is healthy on the smaller machine: keep the old disk as the previous one and drop the archives. */
+  commitShrink(id: string): void {
+    try {
+      const j = this.readResizeJournal(id);
+      if (!j) throw new Error("no resize in flight");
+      const rp = this.resizePaths(id);
+      this.writeResizeJournal(id, { ...j, phase: "committed" });
+      for (const t of RESIZE_TARS) this.fs.rmrf(join(rp.root, t));
+    } finally {
+      this.activeResize.delete(id);
+    }
+  }
+
+  /** Three renames that exchange `home` and `home.prev`. A crash between them is finished or undone by recoverResize. */
+  private swapHomes(id: string): void {
+    const rp = this.resizePaths(id);
+    this.fs.rename(rp.home, rp.swap);
+    this.fs.rename(rp.prev, rp.home);
+    this.fs.rename(rp.swap, rp.prev);
+  }
+  private journalSwap(id: string, j: ResizeJournal): void {
+    const after = { target_gib: j.previous_gib, previous_gib: j.target_gib };
+    this.writeResizeJournal(id, { ...j, phase: "swapping", after });
+    this.swapHomes(id);
+    this.writeResizeJournal(id, { ...j, phase: "committed", target_gib: after.target_gib, previous_gib: after.previous_gib, after: undefined });
+  }
+
+  /**
+   * Go back to the previous disk: stop, exchange the directories, start. The disk that was current is kept as the previous one.
+   * When the machine does not start, the directories are exchanged back. The caller runs the normal restart afterwards.
+   */
+  async restorePreviousDisk(id: string): Promise<{ restoredGiB: number | null }> {
+    const rp = this.resizePaths(id);
+    const j = this.readResizeJournal(id);
+    if (!j || j.phase !== "committed" || !this.fs.exists(rp.prev) || this.fs.exists(rp.swap)) {
+      throw new GrowDiskError("previous_missing", "There is no previous disk to restore.");
+    }
+    this.activeResize.add(id);
+    try {
+      await this.stop(id);
+      this.journalSwap(id, j);
+      try {
+        await this.machineStart(id);
+      } catch (err) {
+        try {
+          await this.machineStop(id);
+        } catch {
+          // not running
+        }
+        const now = this.readResizeJournal(id)!;
+        this.journalSwap(id, now);
+        throw new GrowDiskError("shrink_failed", "The previous disk did not start. The current disk is back and the workspace will be started again.", err);
+      }
+      return { restoredGiB: j.previous_gib };
+    } finally {
+      this.activeResize.delete(id);
+    }
+  }
+
+  /** Delete the kept disk. Only ever removes `<homes>/<id>/home.prev`, after the containment check of ownedDirs. */
+  deletePreviousDisk(id: string): void {
+    const rp = this.resizePaths(id);
+    if (!this.fs.exists(rp.prev)) throw new GrowDiskError("previous_missing", "There is no previous disk to delete.");
+    const rel = relative(this.cfg.homesRoot, rp.prev);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel) || basename(rp.prev) !== "home.prev") throw new Error(`refusing to remove ${rp.prev}`);
+    this.fs.rmrf(rp.prev);
+    this.fs.rmrf(rp.journal);
+    this.fs.rmrf(`${rp.journal}.tmp`);
+  }
+
+  /**
+   * Run at the top of start(): undo an unfinished shrink or restore left by a crash (the old machine goes back), or finish a
+   * half-done swap. Skips a workspace this process is itself resizing. Throws on an unreadable journal, so the start stops.
+   */
+  async recoverResize(id: string): Promise<void> {
+    if (this.activeResize.has(id)) return;
+    const rp = this.resizePaths(id);
+    const j = this.readResizeJournal(id);
+    if (this.fs.exists(rp.swap)) {
+      // A swap stopped part way: `home` missing = after the first rename (put it back); `home` present = after the second (finish).
+      if (this.fs.exists(rp.home)) this.fs.rename(rp.swap, rp.prev);
+      else this.fs.rename(rp.swap, rp.home);
+    }
+    if (!j) return;
+    if (j.phase === "swapping" && j.after) {
+      const done = (await this.currentDiskGiB(id)) === j.after.target_gib;
+      const sizes = done ? j.after : { target_gib: j.target_gib, previous_gib: j.previous_gib };
+      this.writeResizeJournal(id, { ...j, phase: "committed", target_gib: sizes.target_gib, previous_gib: sizes.previous_gib, after: undefined });
+      return;
+    }
+    if (j.phase === "committed") return;
+    await this.undoResize(id);
   }
 
   /** Create the in-distro data dirs (no-op on a host layout). Idempotent; needs the machine running. */
@@ -1042,6 +1389,9 @@ export class LocalRuntime {
     const image = this.cfg.image ?? ws.image ?? LEGACY_WORKSPACE_IMAGE;
     const paths = this.prepare(id);
     const names = containerNames(id);
+
+    // An unfinished shrink or restore is undone BEFORE the machine step looks at what is there. An unreadable journal throws.
+    await this.recoverResize(id);
 
     step("machine");
     if (!(await this.machineExists(id))) await this.machineInit(id);

@@ -436,8 +436,20 @@ const diskGrower = new DiskGrower(
     plan: (id, gib) => local.runtime.planDiskGrow(id, gib),
     track: (work) => local.trackOperation(work),
     grow: (id, gib) => local.runtime.growDisk(id, gib),
+    shrink: {
+      plan: (id, gib) => local.runtime.planDiskShrink(id, gib),
+      run: (id, gib) => local.runtime.shrinkDisk(id, gib, pinnedImageOf(id)),
+      rollback: (id) => local.runtime.rollbackShrink(id),
+      commit: (id) => local.runtime.commitShrink(id),
+    },
+    previous: {
+      exists: (id) => local.runtime.previousDisk(id) !== null,
+      restore: (id) => local.runtime.restorePreviousDisk(id),
+      delete: (id) => local.runtime.deletePreviousDisk(id),
+    },
+    shrinkState: (id) => local.runtime.shrinkState(id),
     restart: async (id) => (await local.retry(id, async () => cachedIdentityPublicKey() ?? (await identityPublicKey()))) && !!local.registry.get(id),
-    read: async (id) => {
+    read: async (id, light) => {
       let currentGiB: number | null = null;
       try {
         currentGiB = await local.runtime.currentDiskGiB(id);
@@ -448,8 +460,8 @@ const diskGrower = new DiskGrower(
       let minGiB: number | null = null;
       try {
         // The machine is down while a resize runs: asking it would only stall every status poll.
-        if (diskGrower.current(id).state === "running") throw new Error("resize running");
-        usedBytes = (await local.runtime.engineStorage(id)).usedBytes ?? null;
+        if (light) throw new Error("not needed");
+        usedBytes = await local.runtime.engineUsedBytes(id);
         if (usedBytes !== null) minGiB = minDiskGiB(usedBytes, local.runtime.engineFloor(id).bytes);
       } catch {
         usedBytes = null;
@@ -463,10 +475,22 @@ const diskGrower = new DiskGrower(
   DISK_GROW_HOST_RESERVE_BYTES,
 );
 
-async function growDisk(id: string, gib: number): Promise<{ status: number; body: Record<string, unknown> }> {
+/** The core image this workspace runs: the one a shrink saves and loads again. */
+function pinnedImageOf(id: string): string {
+  const ws = local.registry.get(id);
+  return ws ? pinnedImage(ws) : WORKSPACE_IMAGE;
+}
+
+async function growDisk(id: string, gib: number, opts: { confirmShrink?: boolean } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
   const ws = local.registry.get(id);
   if (!ws || ws.sub !== currentSub() || !currentToken) return { status: 403, body: { error: "unknown_workspace" } };
-  return diskGrower.start(id, gib);
+  return diskGrower.start(id, gib, opts);
+}
+
+async function previousDisk(id: string, action: "restore" | "delete"): Promise<{ status: number; body: Record<string, unknown> }> {
+  const ws = local.registry.get(id);
+  if (!ws || ws.sub !== currentSub() || !currentToken) return { status: 403, body: { error: "unknown_workspace" } };
+  return diskGrower.startPrevious(id, action);
 }
 
 /** About > engine block. The one place the engine is named; "bundled" is both the kind and the selection source (ADR 0001). */
@@ -519,7 +543,8 @@ function desktopBridge(id: string) {
     },
     reclaimSpace: () => reclaimSpace(id),
     diskInfo: async () => ({ ...(await diskGrower.options(id)), status: diskGrower.current(id) }),
-    growDisk: (gib: number) => growDisk(id, gib),
+    growDisk: (gib: number, opts?: { confirmShrink?: boolean }) => growDisk(id, gib, opts),
+    previousDisk: (action: "restore" | "delete") => previousDisk(id, action),
     requestUpgrade(): { status: number; body: Record<string, unknown> } {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub() || !currentToken) return { status: 403, body: { error: "unknown_workspace" } };

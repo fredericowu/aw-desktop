@@ -185,3 +185,121 @@ describe("DiskGrower", () => {
     expect(minDiskGiB(0, 10 * GIB)).toBe(10);
   });
 });
+
+describe("DiskGrower shrink and previous disk", () => {
+  function shrinkMake(over: Partial<DiskGrowDeps> = {}, shrinkOver: Partial<NonNullable<DiskGrowDeps["shrink"]>> = {}) {
+    const log: string[] = [];
+    const shrink: NonNullable<DiskGrowDeps["shrink"]> = {
+      plan: async (_id, gib) => { log.push(`splan ${gib}`); return { currentGiB: 40 }; },
+      run: async (_id, gib) => { log.push(`shrink ${gib}`); return {}; },
+      rollback: async () => { log.push("rollback"); },
+      commit: () => { log.push("commit"); },
+      ...shrinkOver,
+    };
+    const previous: NonNullable<DiskGrowDeps["previous"]> = {
+      exists: () => true,
+      restore: async () => { log.push("restore"); },
+      delete: () => { log.push("delete"); },
+    };
+    const m = make({ shrink, previous, restart: async () => { log.push("restart"); return true; }, ...over });
+    // reuse the harness slot log: keep one combined timeline
+    return { ...m, log, mlog: m.log };
+  }
+
+  it("a smaller size without confirm_shrink is 400 shrink_confirm_required and nothing runs", async () => {
+    const { g, log } = shrinkMake();
+    const r = await g.start("a", 30);
+    expect(r.status).toBe(400);
+    expect(r.body.error).toBe("shrink_confirm_required");
+    expect(log).toEqual([]);
+    expect(g.current("a").state).toBe("idle");
+  });
+  it("a smaller size in a build without shrink is refused 400 unsupported", async () => {
+    const { g } = make();
+    const r = await g.start("a", 30, { confirmShrink: true });
+    expect(r.status).toBe(400);
+    expect(r.body.error).toBe("unsupported");
+  });
+  it("a confirmed shrink: plan, run, normal restart, commit, release, done", async () => {
+    const { g, log, mlog } = shrinkMake();
+    const r = await g.start("a", 30, { confirmShrink: true });
+    expect(r.status).toBe(202);
+    expect(r.body).toMatchObject({ operation: "shrink", target_gib: 30, previous_gib: 40 });
+    await settle();
+    expect(log).toEqual(["splan 30", "shrink 30", "restart", "commit"]);
+    expect(mlog).toContain("release");
+    expect(g.current("a")).toMatchObject({ state: "done", operation: "shrink", target_gib: 30 });
+  });
+  it("a refused shrink plan is 400 with its reason and the slot is released", async () => {
+    const { g, mlog, isHeld } = shrinkMake({}, { plan: async () => { throw new GrowDiskError("named_volumes", "lost: data"); } });
+    const r = await g.start("a", 30, { confirmShrink: true });
+    expect(r.status).toBe(400);
+    expect(r.body).toMatchObject({ error: "named_volumes", message: "lost: data" });
+    expect(isHeld()).toBe(false);
+    expect(mlog).toContain("release");
+  });
+  it("a failed shrink still restarts, never commits, and says it failed", async () => {
+    const { g, log } = shrinkMake({}, { run: async () => { throw new GrowDiskError("shrink_failed", "back on the old disk"); } });
+    await g.start("a", 30, { confirmShrink: true });
+    await settle();
+    expect(log).toEqual(["splan 30", "restart"]);
+    expect(g.current("a")).toMatchObject({ state: "failed", code: "shrink_failed", message: "back on the old disk" });
+  });
+  it("a good shrink whose workspace does not start is rolled back and started on the old machine", async () => {
+    let n = 0;
+    const { g, log } = shrinkMake({ restart: async () => { n++; log2.push(`restart${n}`); return n > 1; } });
+    const log2: string[] = [];
+    await g.start("a", 30, { confirmShrink: true });
+    await settle();
+    expect(log2).toEqual(["restart1", "restart2"]);
+    expect(log).not.toContain("commit");
+    expect(log).toContain("rollback");
+    expect(g.current("a")).toMatchObject({ state: "failed" });
+    expect(g.current("a").message).toMatch(/previous disk is back/);
+  });
+  it("the whole shrink is tracked and a failing commit is reported, not hidden", async () => {
+    const { g, tracked } = shrinkMake({}, { commit: () => { throw new Error("disk full"); } });
+    await g.start("a", 30, { confirmShrink: true });
+    expect(tracked).toHaveLength(1);
+    await settle();
+    expect(g.current("a")).toMatchObject({ state: "failed", code: "commit_failed" });
+  });
+  it("restore and delete run in the slot, restart after, and report", async () => {
+    const { g, log, mlog } = shrinkMake();
+    expect((await g.startPrevious("a", "restore")).status).toBe(202);
+    await settle();
+    expect(log).toEqual(["restore", "restart"]);
+    expect(g.current("a")).toMatchObject({ state: "done", operation: "restore" });
+    expect((await g.startPrevious("a", "delete")).status).toBe(202);
+    await settle();
+    expect(log).toEqual(["restore", "restart", "delete", "restart"]);
+    expect(mlog.filter((x) => x === "release")).toHaveLength(2);
+  });
+  it("a failed restore still restarts and says so", async () => {
+    const m = make({
+      previous: { exists: () => true, restore: async () => { throw new GrowDiskError("previous_missing", "nothing to restore"); }, delete: () => undefined },
+    });
+    await m.g.startPrevious("a", "restore");
+    await settle();
+    expect(m.log).toContain("restart");
+    expect(m.g.current("a")).toMatchObject({ state: "failed", operation: "restore", code: "previous_missing", message: "nothing to restore" });
+  });
+  it("previous: 409 when busy, 400 when nothing is kept, 400 in a build without it", async () => {
+    expect((await shrinkMake({}, {}).g.startPrevious("a", "delete")).status).toBe(202);
+    const busyOne = make({ previous: { exists: () => true, restore: async () => undefined, delete: () => undefined } }, { busy: true });
+    expect((await busyOne.g.startPrevious("a", "delete")).status).toBe(409);
+    const none = make({ previous: { exists: () => false, restore: async () => undefined, delete: () => undefined } });
+    expect((await none.g.startPrevious("a", "delete")).body.error).toBe("previous_missing");
+    expect((await make().g.startPrevious("a", "delete")).body.error).toBe("unsupported");
+  });
+  it("options: a build with shrink returns the kept disk, and while running it does not ask the machine", async () => {
+    let asked = 0;
+    const { g } = shrinkMake({ shrinkState: async () => { asked++; return { supported: true, blockers: [], previous: { size_gib: 80, bytes_on_host: null } }; } });
+    const o = await g.options("a");
+    expect(o).toMatchObject({ shrink_supported: true, previous_disk: { size_gib: 80 } });
+    expect(asked).toBe(1);
+    await g.start("a", 30, { confirmShrink: true });
+    await g.options("a");
+    expect(asked).toBe(1); // running: not asked again
+  });
+});

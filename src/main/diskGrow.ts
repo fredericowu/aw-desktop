@@ -11,12 +11,7 @@ export const SHRINK_UNSUPPORTED_REASON_PLATFORM = "The disk size is not enforced
 /** Shown when this build of the app has no shrink. */
 export const SHRINK_UNSUPPORTED_REASON_BUILD = "Shrinking the disk is not available in this version of AW Desktop.";
 
-const GIB = 1024 ** 3;
-
-/** Smallest disk a shrink may target: the space in use plus the install floor, rounded up to a multiple of 10 GiB. */
-export function minDiskGiB(usedBytes: number, floorBytes: number): number {
-  return Math.ceil((usedBytes + floorBytes) / GIB / 10) * 10;
-}
+export { minDiskGiB } from "./localRuntime";
 
 export interface PreviousDiskInfo {
   size_gib: number | null;
@@ -33,10 +28,12 @@ export interface ShrinkState {
   previous: PreviousDiskInfo | null;
 }
 
-export type DiskGrowPhase = "checking" | "stopping" | "resizing" | "starting";
+export type DiskGrowPhase = "checking" | "stopping" | "resizing" | "building" | "starting";
+export type DiskOperation = "grow" | "shrink" | "restore" | "delete";
 
 export interface DiskGrowStatus {
   state: "idle" | "running" | "done" | "failed";
+  operation?: DiskOperation;
   phase?: DiskGrowPhase;
   target_gib?: number;
   previous_gib?: number;
@@ -72,9 +69,25 @@ export interface DiskGrowDeps {
   /** Start the workspace again. Runs after a failure too, so no outcome leaves the workspace down. */
   restart(id: string): Promise<boolean>;
   /** Read the current size and host free space without a target (for the picker). */
-  read(id: string): Promise<{ currentGiB: number | null; hostFreeBytes: number | null; usedBytes?: number | null; minGiB?: number | null }>;
+  read(id: string, light?: boolean): Promise<{ currentGiB: number | null; hostFreeBytes: number | null; usedBytes?: number | null; minGiB?: number | null }>;
   /** Shrink availability and the kept disk. Absent = this build has no shrink. */
   shrinkState?(id: string): Promise<ShrinkState>;
+  /** Shrink by rebuilding the machine. Absent = this build has no shrink (a smaller size is refused). */
+  shrink?: {
+    plan(id: string, gib: number): Promise<{ currentGiB: number }>;
+    /** Check, save images, rebuild the machine at the new size. Rolls itself back on failure. */
+    run(id: string, gib: number): Promise<unknown>;
+    /** Put the old machine back after a good run whose workspace did not start. */
+    rollback(id: string): Promise<void>;
+    /** The workspace is healthy on the new machine: keep the old disk as the previous one. */
+    commit(id: string): void | Promise<void>;
+  };
+  /** The disk a shrink kept. Absent = none supported. */
+  previous?: {
+    exists(id: string): boolean;
+    restore(id: string): Promise<unknown>;
+    delete(id: string): void | Promise<void>;
+  };
   /** Whether this platform can resize the disk at all. Absent = supported. */
   supported?(): boolean;
   /** Claim and release the app-wide setup slot; claim false = another operation runs. */
@@ -84,7 +97,14 @@ export interface DiskGrowDeps {
   track<T>(work: () => Promise<T>): Promise<T>;
 }
 
-const msg = (e: unknown): string => (e instanceof GrowDiskError ? e.message : "The disk could not be grown. The workspace will be started again.");
+const msg = (e: unknown, fallback: string): string => (e instanceof GrowDiskError ? e.message : fallback);
+const FALLBACK: Record<DiskOperation, string> = {
+  grow: "The disk could not be grown. The workspace will be started again.",
+  shrink: "The disk could not be shrunk. The workspace will be started again.",
+  restore: "The previous disk could not be restored. The workspace will be started again.",
+  delete: "The previous disk could not be deleted.",
+};
+const busy = { status: 409, body: { error: "busy", message: "Another operation is in progress. Try again when it finishes." } };
 
 export class DiskGrower {
   /** Per workspace: the setup slot is app-wide, but a status and its message belong to the workspace that asked. */
@@ -96,7 +116,7 @@ export class DiskGrower {
   }
 
   async options(id: string): Promise<DiskGrowOptions> {
-    const read = await this.deps.read(id);
+    const read = await this.deps.read(id, this.current(id).state === "running");
     const { currentGiB, hostFreeBytes } = read;
     const facts = { used_bytes: read.usedBytes ?? null, min_gib: read.minGiB ?? null };
     if (this.deps.supported && !this.deps.supported()) {
@@ -110,7 +130,8 @@ export class DiskGrower {
         ? []
         : DISK_SIZE_CHOICES_GIB.filter((g) => g > currentGiB && g <= MAX_DISK_GIB && hostFreeBytes >= (g - currentGiB) * 1024 ** 3 + this.reserveBytes);
     let shrink: ShrinkState = { supported: false, reason: SHRINK_UNSUPPORTED_REASON_BUILD, blockers: [], previous: null };
-    if (this.deps.shrinkState) {
+    // While an operation runs the machine is down: report what is known without asking it.
+    if (this.deps.shrinkState && this.current(id).state !== "running") {
       try {
         shrink = await this.deps.shrinkState(id);
       } catch {
@@ -125,21 +146,49 @@ export class DiskGrower {
   }
 
   /**
-   * Validate, claim the slot, and run the grow in the background. Resolves with the HTTP answer: 202 once the grow is
-   * running, 409 when another operation holds the slot, 400 for a refusal. Nothing is stopped before the checks pass.
+   * Validate, claim the slot, and run the resize in the background. Resolves with the HTTP answer: 202 once it is
+   * running, 409 when another operation holds the slot, 400 for a refusal. A size below the current one is a shrink and
+   * needs `confirmShrink`. Nothing is stopped before the checks pass.
    */
-  async start(id: string, gib: number): Promise<{ status: number; body: Record<string, unknown> }> {
-    if (!this.deps.claim()) return { status: 409, body: { error: "busy", message: "Another operation is in progress. Try again when it finishes." } };
+  async start(id: string, gib: number, opts: { confirmShrink?: boolean } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
+    if (!this.deps.claim()) return busy;
     let handedOff = false;
     try {
-      const plan = await this.deps.plan(id, gib);
-      this.set(id, { state: "running", phase: "checking", target_gib: gib, previous_gib: plan.currentGiB });
+      const { currentGiB } = await this.deps.read(id, true);
+      const shrinking = currentGiB !== null && gib < currentGiB;
+      if (shrinking && opts.confirmShrink !== true) {
+        return { status: 400, body: { ok: false, error: "shrink_confirm_required", message: "Shrinking needs a separate confirmation: it rebuilds the machine and takes 5 to 15 minutes." } };
+      }
+      if (shrinking && !this.deps.shrink) {
+        return { status: 400, body: { ok: false, error: "unsupported", message: SHRINK_UNSUPPORTED_REASON_BUILD } };
+      }
+      const plan = shrinking ? await this.deps.shrink!.plan(id, gib) : await this.deps.plan(id, gib);
+      const operation: DiskOperation = shrinking ? "shrink" : "grow";
+      this.set(id, { state: "running", operation, phase: "checking", target_gib: gib, previous_gib: plan.currentGiB });
       handedOff = true;
-      void this.deps.track(() => this.run(id, gib, plan.currentGiB)).catch(() => undefined);
-      return { status: 202, body: { ok: true, target_gib: gib, previous_gib: plan.currentGiB } };
+      void this.deps.track(() => (shrinking ? this.runShrink(id, gib, plan.currentGiB) : this.run(id, gib, plan.currentGiB))).catch(() => undefined);
+      return { status: 202, body: { ok: true, operation, target_gib: gib, previous_gib: plan.currentGiB } };
     } catch (err) {
       const code = err instanceof GrowDiskError ? err.code : "check_failed";
       return { status: 400, body: { ok: false, error: code, message: err instanceof GrowDiskError ? err.message : "The disk size could not be checked, so nothing was changed." } };
+    } finally {
+      if (!handedOff) this.deps.release();
+    }
+  }
+
+  /** Restore or delete the disk a shrink kept. Same slot, background run and restart as a resize. */
+  async startPrevious(id: string, action: "restore" | "delete"): Promise<{ status: number; body: Record<string, unknown> }> {
+    if (!this.deps.previous) return { status: 400, body: { ok: false, error: "unsupported", message: SHRINK_UNSUPPORTED_REASON_BUILD } };
+    if (!this.deps.claim()) return busy;
+    let handedOff = false;
+    try {
+      if (!this.deps.previous.exists(id)) return { status: 400, body: { ok: false, error: "previous_missing", message: "There is no previous disk." } };
+      this.set(id, { state: "running", operation: action, phase: "checking" });
+      handedOff = true;
+      void this.deps.track(() => this.runPrevious(id, action)).catch(() => undefined);
+      return { status: 202, body: { ok: true, operation: action } };
+    } catch {
+      return { status: 400, body: { ok: false, error: "check_failed", message: "The previous disk could not be checked, so nothing was changed." } };
     } finally {
       if (!handedOff) this.deps.release();
     }
@@ -149,17 +198,25 @@ export class DiskGrower {
     this.statuses.set(id, s);
   }
 
+  private async restartQuietly(id: string): Promise<boolean> {
+    try {
+      return await this.deps.restart(id);
+    } catch {
+      return false;
+    }
+  }
+
   private async run(id: string, gib: number, previous: number): Promise<void> {
     let failure: unknown = null;
     try {
-      this.set(id, { state: "running", phase: "stopping", target_gib: gib, previous_gib: previous });
+      this.set(id, { state: "running", operation: "grow", phase: "stopping", target_gib: gib, previous_gib: previous });
       await this.deps.grow(id, gib);
     } catch (err) {
       failure = err;
     }
     let restarted = false;
     try {
-      this.set(id, { state: "running", phase: "starting", target_gib: gib, previous_gib: previous });
+      this.set(id, { state: "running", operation: "grow", phase: "starting", target_gib: gib, previous_gib: previous });
       restarted = await this.deps.restart(id);
     } catch {
       restarted = false;
@@ -168,11 +225,83 @@ export class DiskGrower {
       if (failure) {
         const code = failure instanceof GrowDiskError ? failure.code : "grow_failed";
         const tail = restarted ? "" : " The workspace did not start again: use Retry in the banner.";
-        this.set(id, { state: "failed", target_gib: gib, previous_gib: previous, code, message: msg(failure) + tail });
+        this.set(id, { state: "failed", operation: "grow", target_gib: gib, previous_gib: previous, code, message: msg(failure, FALLBACK.grow) + tail });
       } else if (!restarted) {
-        this.set(id, { state: "failed", target_gib: gib, previous_gib: previous, code: "restart_failed", message: `The disk is now ${gib} GiB, but the workspace did not start again. Use Retry in the banner.` });
+        this.set(id, { state: "failed", operation: "grow", target_gib: gib, previous_gib: previous, code: "restart_failed", message: `The disk is now ${gib} GiB, but the workspace did not start again. Use Retry in the banner.` });
       } else {
-        this.set(id, { state: "done", target_gib: gib, previous_gib: previous, message: `The disk is now ${gib} GiB.` });
+        this.set(id, { state: "done", operation: "grow", target_gib: gib, previous_gib: previous, message: `The disk is now ${gib} GiB.` });
+      }
+    } finally {
+      this.deps.release();
+    }
+  }
+
+  private async runShrink(id: string, gib: number, previous: number): Promise<void> {
+    const shrink = this.deps.shrink!;
+    const base = { operation: "shrink" as const, target_gib: gib, previous_gib: previous };
+    let failure: unknown = null;
+    try {
+      this.set(id, { state: "running", phase: "building", ...base });
+      await shrink.run(id, gib); // rolls itself back when it throws
+    } catch (err) {
+      failure = err;
+    }
+    this.set(id, { state: "running", phase: "starting", ...base });
+    let restarted = await this.restartQuietly(id);
+    let commitFailed = false;
+    if (!failure && restarted) {
+      try {
+        await shrink.commit(id);
+      } catch {
+        commitFailed = true;
+      }
+    } else if (!failure) {
+      // The smaller machine is up but the workspace did not come healthy on it: back to the old machine, then start that.
+      try {
+        await shrink.rollback(id);
+        failure = new GrowDiskError("shrink_failed", "The workspace did not start on the smaller disk. The previous disk is back.");
+      } catch (err) {
+        failure = err;
+      }
+      restarted = await this.restartQuietly(id);
+    }
+    try {
+      if (failure) {
+        const code = failure instanceof GrowDiskError ? failure.code : "shrink_failed";
+        const tail = restarted ? "" : " The workspace did not start again: use Retry in the banner.";
+        this.set(id, { state: "failed", ...base, code, message: msg(failure, FALLBACK.shrink) + tail });
+      } else if (commitFailed) {
+        this.set(id, { state: "failed", ...base, code: "commit_failed", message: `The disk is now ${gib} GiB, but the change could not be finalised. Restart AW Desktop; it may go back to the previous disk.` });
+      } else {
+        this.set(id, { state: "done", ...base, message: `The disk is now ${gib} GiB. The previous disk is kept until you delete it.` });
+      }
+    } finally {
+      this.deps.release();
+    }
+  }
+
+  private async runPrevious(id: string, action: "restore" | "delete"): Promise<void> {
+    const prev = this.deps.previous!;
+    const base = { operation: action };
+    let failure: unknown = null;
+    try {
+      this.set(id, { state: "running", phase: action === "restore" ? "stopping" : "checking", ...base });
+      if (action === "restore") await prev.restore(id);
+      else await prev.delete(id);
+    } catch (err) {
+      failure = err;
+    }
+    this.set(id, { state: "running", phase: "starting", ...base });
+    const restarted = await this.restartQuietly(id);
+    try {
+      if (failure) {
+        const code = failure instanceof GrowDiskError ? failure.code : `${action}_failed`;
+        const tail = restarted ? "" : " The workspace did not start again: use Retry in the banner.";
+        this.set(id, { state: "failed", ...base, code, message: msg(failure, FALLBACK[action]) + tail });
+      } else if (!restarted) {
+        this.set(id, { state: "failed", ...base, code: "restart_failed", message: "The workspace did not start again. Use Retry in the banner." });
+      } else {
+        this.set(id, { state: "done", ...base, message: action === "restore" ? "The workspace is back on the previous disk." : "The previous disk was deleted." });
       }
     } finally {
       this.deps.release();

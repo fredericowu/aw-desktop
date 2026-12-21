@@ -246,6 +246,8 @@ describe("desktop bridge (/desktop/v1)", () => {
   let reclaimed = 0;
   let preflighted = 0;
   const grown: number[] = [];
+  const confirms: boolean[] = [];
+  const previous: string[] = [];
   beforeAll(async () => {
     dPort = await freePort();
     dFront = createFrontServer({
@@ -267,9 +269,14 @@ describe("desktop bridge (/desktop/v1)", () => {
           return { status: 200, body: { ok: true, freed_bytes: 5 } };
         },
         diskInfo: async () => ({ current_gib: 40, options_gib: [80], status: { state: "idle" } }),
-        growDisk: async (gib: number) => {
+        growDisk: async (gib: number, opts?: { confirmShrink?: boolean }) => {
           grown.push(gib);
+          confirms.push(opts?.confirmShrink === true);
           return { status: 202, body: { ok: true, target_gib: gib } };
+        },
+        previousDisk: async (action: "restore" | "delete") => {
+          previous.push(action);
+          return { status: 202, body: { ok: true, operation: action } };
         },
       },
     });
@@ -372,12 +379,49 @@ describe("desktop bridge (/desktop/v1)", () => {
       expect(grown).toEqual([120]);
     });
   });
+  describe("engine/disk shrink and previous disk", () => {
+    const okH = () => ({ origin: origin(), "content-type": "application/json" });
+    const post = (path: string, headers: Record<string, string>, body: string, method = "POST") => get(dPort, path, { method, headers, body });
+    it("a resize passes confirm_shrink on to the bridge only when it is exactly true", async () => {
+      grown.length = 0;
+      confirms.length = 0;
+      await post("/desktop/v1/engine/disk", okH(), JSON.stringify({ disk_gib: 50, confirm: true }));
+      await post("/desktop/v1/engine/disk", okH(), JSON.stringify({ disk_gib: 50, confirm: true, confirm_shrink: "true" }));
+      await post("/desktop/v1/engine/disk", okH(), JSON.stringify({ disk_gib: 50, confirm: true, confirm_shrink: true }));
+      expect(confirms).toEqual([false, false, true]);
+    });
+    it("previous: Origin, JSON type and method are guarded and nothing runs when refused", async () => {
+      previous.length = 0;
+      const body = JSON.stringify({ action: "delete", confirm: true });
+      expect((await post("/desktop/v1/engine/disk/previous", { origin: "http://evil.com", "content-type": "application/json" }, body)).status).toBe(403);
+      expect((await post("/desktop/v1/engine/disk/previous", { "content-type": "application/json" }, body)).status).toBe(403);
+      expect((await post("/desktop/v1/engine/disk/previous", { origin: origin(), "content-type": "text/plain" }, body)).status).toBe(415);
+      expect((await post("/desktop/v1/engine/disk/previous", okH(), body, "GET")).status).toBe(405);
+      expect(previous).toEqual([]);
+    });
+    it("previous: needs confirm:true and a known action", async () => {
+      previous.length = 0;
+      expect((await post("/desktop/v1/engine/disk/previous", okH(), JSON.stringify({ action: "delete" }))).status).toBe(400);
+      expect((await post("/desktop/v1/engine/disk/previous", okH(), JSON.stringify({ action: "wipe", confirm: true }))).status).toBe(400);
+      expect((await post("/desktop/v1/engine/disk/previous", okH(), "not json")).status).toBe(400);
+      expect(previous).toEqual([]);
+    });
+    it("previous: restore and delete reach the bridge and relay its answer", async () => {
+      previous.length = 0;
+      const r = await post("/desktop/v1/engine/disk/previous", okH(), JSON.stringify({ action: "restore", confirm: true }));
+      expect(r.status).toBe(202);
+      expect(JSON.parse(r.body)).toEqual({ ok: true, operation: "restore" });
+      await post("/desktop/v1/engine/disk/previous", okH(), JSON.stringify({ action: "delete", confirm: true }));
+      expect(previous).toEqual(["restore", "delete"]);
+    });
+  });
   it("a bridge without the engine methods 404s those paths", async () => {
     const p = await freePort();
     const bare = createFrontServer({ uiPort: p, apiPort, staticDir: join(dir, "ui"), desktop: { about: async () => ({}), requestUpgrade: () => ({ status: 202, body: {} }) } });
     await bare.listen();
     expect((await get(p, "/desktop/v1/engine/preflight")).status).toBe(404);
     expect((await get(p, "/desktop/v1/engine/disk")).status).toBe(404);
+    expect((await get(p, "/desktop/v1/engine/disk/previous", { method: "POST", headers: { origin: `http://127.0.0.1:${p}`, "content-type": "application/json" }, body: "{}" })).status).toBe(404);
     expect((await get(p, "/desktop/v1/engine/reclaim", { method: "POST", headers: { origin: `http://127.0.0.1:${p}`, "content-type": "application/json" }, body: "{}" })).status).toBe(404);
     await bare.close();
   });
