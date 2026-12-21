@@ -373,6 +373,24 @@ describe("previous disk: restore and delete", () => {
     expect(s.entries.has(SWAP)).toBe(false);
     expect(journal(s)).toMatchObject({ phase: "committed", target_gib: homeDisk, previous_gib: homeDisk === 30 ? 40 : 30 });
   });
+
+  it("a swapping journal stays as it is when the disk size cannot be read", async () => {
+    const s = await shrunk();
+    const jj = journal(s);
+    s.entries.set(JOURNAL, JSON.stringify({ ...jj, phase: "swapping", after: { target_gib: jj.previous_gib, previous_gib: jj.target_gib } }));
+    s.putMachine(HOME, { ...s.machine(HOME)!, disk: undefined as unknown as number }); // inspect answers without a DiskSize
+    await s.rt.recoverResize(ID);
+    expect(journal(s)).toMatchObject({ phase: "swapping" });
+  });
+
+  it("an unreadable journal with a kept disk says so in the shrink state, and offers no delete", async () => {
+    const s = sim({ files: { [JOURNAL]: "{garbage" } });
+    s.fs.rename(HOME, PREV);
+    const st = await s.rt.shrinkState(ID);
+    expect(st.previous).toBeNull();
+    expect(st.blockers.join(" ")).toMatch(/unreadable/);
+    expect(() => s.rt.deletePreviousDisk(ID)).toThrow(GrowDiskError);
+  });
 });
 
 describe("the moment with no machine", () => {

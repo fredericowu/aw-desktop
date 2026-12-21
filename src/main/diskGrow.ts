@@ -291,8 +291,11 @@ export class DiskGrower {
     } catch (err) {
       failure = err;
     }
-    // Deleting the kept disk never touches the running machine, so only a restore restarts.
-    const restarted = action === "delete" ? true : (this.set(id, { state: "running", phase: "starting", ...base }), await this.restartQuietly(id));
+    let restarted = true; // Deleting the kept disk never touches the running machine, so only a restore restarts.
+    if (action === "restore") {
+      this.set(id, { state: "running", phase: "starting", ...base });
+      restarted = await this.restartQuietly(id);
+    }
     try {
       if (failure) {
         const code = failure instanceof GrowDiskError ? failure.code : `${action}_failed`;

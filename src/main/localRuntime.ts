@@ -1023,6 +1023,11 @@ export class LocalRuntime {
     if (!this.canGrowDisk()) return { supported: false, blockers: [], previous };
     const blockers: string[] = [];
     try {
+      this.readResizeJournal(id); // throws when unreadable: say so, instead of a silent "no previous disk"
+    } catch {
+      return { supported: false, reason: "Shrinking is not available right now.", blockers: ["The record of the last disk change is unreadable, so the kept disk cannot be restored or deleted from here. Contact support before changing it."], previous };
+    }
+    try {
       if (previous) blockers.push("A previous disk is kept. Delete it or restore it first.");
       if (this.readResizeJournal(id) && !previous) blockers.push("A disk change is unfinished. Start the workspace to finish it.");
       if (this.readJournal(workspacePaths(this.cfg, id))) blockers.push("A workspace upgrade is unfinished.");
