@@ -38,6 +38,7 @@ browser can't.
 | **Upgrade on your terms** | A local workspace keeps the core it was created with. When a newer one ships, the row offers **Upgrade workspace** after a confirmation, with rollback if anything fails. |
 | **Disk space, handled** | A low-storage notice appears before you hit a wall, and **Settings → About → Grow disk** enlarges the engine disk from the app (macOS). |
 | **Your session stays safe** | Sessions are stored through the OS keychain (Electron `safeStorage`). If the keychain is unavailable, you see a warning and the session lives in memory only. |
+| **Pop-outs are real windows** | The workspace's "open in external window" button opens a separate native window, signed in and on the same session. Links to other sites still open in your system browser. |
 | **Stays current** | Packaged builds update themselves from GitHub Releases. |
 
 ## Install

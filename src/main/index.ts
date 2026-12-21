@@ -139,8 +139,8 @@ async function openWorkspace(slug: string, isCurrent: () => boolean = () => true
             liveAuthWindow()?.hide();
             shellLocalPort = localWs ? localWs.uiPort : null;
             shellWindow = localWs
-              ? createShellWindow(`http://127.0.0.1:${localWs.uiPort}/`, `http://127.0.0.1:${localWs.uiPort}`)
-              : createShellWindow(workspaceUrl(slug));
+              ? createShellWindow(`http://127.0.0.1:${localWs.uiPort}/`, `http://127.0.0.1:${localWs.uiPort}`, watchForSessionExpiry)
+              : createShellWindow(workspaceUrl(slug), undefined, watchForSessionExpiry);
             watchForSessionExpiry(shellWindow);
             attachRecoveryBanner(shellWindow, localWs ? localWs.id : null);
           },
