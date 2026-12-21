@@ -1,0 +1,68 @@
+name: Popout Smoke
+
+# Packaged-app e2e (e2e/run.mjs) against the mock backend on a disposable macos-15 runner (card 43d5bf3b).
+# Builds an UNPUBLISHED, unsigned package, so nothing is signed, published or run on an owner machine.
+# Deliberately NOT a required check.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit/branch of the app to package (default: the dispatching ref)"
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - .github/workflows/popout-smoke.yml
+      - e2e/run.mjs
+      - e2e/mock-backend.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: popout-smoke-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: e2e (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      GH_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: bash scripts/fetch-ui.sh
+      - run: bash scripts/fetch-engine.sh
+      - run: npm run build
+      - run: npx electron-builder --mac zip --arm64 --publish never
+      - run: codesign --force --deep -s - "dist/mac-arm64/AW Desktop.app"
+
+      - name: Self-signed certificate for the mock backend
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=127.0.0.1.nip.io" \
+            -addext "subjectAltName=DNS:*.127.0.0.1.nip.io,DNS:127.0.0.1.nip.io" \
+            -keyout "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/cert.pem"
+
+      - name: Run the packaged-app e2e
+        run: |
+          work="$RUNNER_TEMP/popout-e2e"; mkdir -p "$work"; : > "$work/mock.jsonl"
+          node e2e/mock-backend.mjs 9444 "$RUNNER_TEMP/cert.pem" "$RUNNER_TEMP/key.pem" "$work/mock.jsonl" &
+          sleep 2
+          NODE_TLS_REJECT_UNAUTHORIZED=0 node e2e/run.mjs "$PWD/dist/mac-arm64/AW Desktop.app" "$work" 9444
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: popout-smoke
+          path: ${{ runner.temp }}/popout-e2e
+          if-no-files-found: warn
