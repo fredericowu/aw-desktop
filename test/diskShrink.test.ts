@@ -337,6 +337,16 @@ describe("previous disk: restore and delete", () => {
     expect(s.rt.previousDisk(ID)).toBeNull();
   });
 
+  it("delete is refused while the shrink is not committed: home.prev is the rollback target", async () => {
+    const s = sim();
+    await s.rt.shrinkDisk(ID, 30, CORE); // phase stays "renamed" until commitShrink
+    expect(journal(s)).toMatchObject({ phase: "renamed" });
+    expect(s.rt.previousDisk(ID)).toBeNull();
+    expect(() => s.rt.deletePreviousDisk(ID)).toThrow(GrowDiskError);
+    expect(s.fs.exists(PREV)).toBe(true);
+    expect(journal(s)).not.toBeNull();
+  });
+
   it("delete with nothing kept is refused", () => {
     const s = sim();
     expect(() => s.rt.deletePreviousDisk(ID)).toThrow(GrowDiskError);
