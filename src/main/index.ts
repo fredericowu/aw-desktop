@@ -549,6 +549,12 @@ function desktopBridge(id: string) {
     diskInfo: async () => ({ ...(await diskGrower.options(id)), status: diskGrower.current(id) }),
     growDisk: (gib: number, opts?: { confirmShrink?: boolean }) => growDisk(id, gib, opts),
     previousDisk: (action: "restore" | "delete") => previousDisk(id, action),
+    // Same path as Cmd+Q: app.quit() -> before-quit -> local.stopAll() (waits for in-flight runtime operations) -> exit.
+    // Deferred so the 202 reaches the SPA before the loopback server goes away.
+    shutdown(): { status: number; body: Record<string, unknown> } {
+      setTimeout(() => app.quit(), 400).unref();
+      return { status: 202, body: { ok: true } };
+    },
     requestUpgrade(): { status: number; body: Record<string, unknown> } {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub() || !currentToken) return { status: 403, body: { error: "unknown_workspace" } };

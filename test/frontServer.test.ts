@@ -244,6 +244,7 @@ describe("desktop bridge (/desktop/v1)", () => {
   let dFront: FrontServer;
   let requested = 0;
   let reclaimed = 0;
+  let shutdowns = 0;
   let preflighted = 0;
   const grown: number[] = [];
   const confirms: boolean[] = [];
@@ -277,6 +278,10 @@ describe("desktop bridge (/desktop/v1)", () => {
         previousDisk: async (action: "restore" | "delete") => {
           previous.push(action);
           return { status: 202, body: { ok: true, operation: action } };
+        },
+        shutdown: () => {
+          shutdowns++;
+          return { status: 202, body: { ok: true } };
         },
       },
     });
@@ -413,6 +418,28 @@ describe("desktop bridge (/desktop/v1)", () => {
       expect(JSON.parse(r.body)).toEqual({ ok: true, operation: "restore" });
       await post("/desktop/v1/engine/disk/previous", okH(), JSON.stringify({ action: "delete", confirm: true }));
       expect(previous).toEqual(["restore", "delete"]);
+    });
+  });
+  describe("shutdown", () => {
+    const okH = () => ({ origin: origin(), "content-type": "application/json" });
+    const post = (headers: Record<string, string>, body: string, method = "POST") => get(dPort, "/desktop/v1/shutdown", { method, headers, body });
+    it("is guarded by Origin, JSON type, method and confirm:true; nothing runs when refused", async () => {
+      shutdowns = 0;
+      const body = JSON.stringify({ confirm: true });
+      expect((await post({ origin: "http://evil.com", "content-type": "application/json" }, body)).status).toBe(403);
+      expect((await post({ "content-type": "application/json" }, body)).status).toBe(403);
+      expect((await post({ origin: origin(), "content-type": "text/plain" }, body)).status).toBe(415);
+      expect((await post(okH(), body, "GET")).status).toBe(405);
+      expect((await post(okH(), "{}")).status).toBe(400);
+      expect((await post(okH(), "not json")).status).toBe(400);
+      expect(shutdowns).toBe(0);
+    });
+    it("a confirmed request reaches the bridge once and relays its answer", async () => {
+      shutdowns = 0;
+      const r = await post(okH(), JSON.stringify({ confirm: true }));
+      expect(r.status).toBe(202);
+      expect(JSON.parse(r.body)).toEqual({ ok: true });
+      expect(shutdowns).toBe(1);
     });
   });
   it("a bridge without the engine methods 404s those paths", async () => {
