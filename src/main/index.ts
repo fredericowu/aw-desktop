@@ -457,16 +457,20 @@ const diskGrower = new DiskGrower(
         currentGiB = null;
       }
       let usedBytes: number | null = null;
+      let fsBytes: number | null = null;
       let minGiB: number | null = null;
       try {
         // The machine is down while a resize runs: asking it would only stall every status poll.
         if (light) throw new Error("not needed");
-        usedBytes = await local.runtime.engineUsedBytes(id);
+        const disk = await local.runtime.engineDisk(id);
+        usedBytes = disk?.usedBytes ?? null;
+        fsBytes = disk?.sizeBytes ?? null;
         if (usedBytes !== null) minGiB = minDiskGiB(usedBytes, local.runtime.engineFloor(id).bytes);
       } catch {
         usedBytes = null;
+        fsBytes = null;
       }
-      return { currentGiB, hostFreeBytes: local.runtime.hostFreeFor(id), usedBytes, minGiB };
+      return { currentGiB, hostFreeBytes: local.runtime.hostFreeFor(id), usedBytes, fsBytes, minGiB };
     },
     supported: () => local.runtime.canGrowDisk(),
     claim: () => setupSlot.claim(),
