@@ -30,6 +30,8 @@ export interface DesktopBridge {
   growDisk?(gib: number, opts?: { confirmShrink?: boolean }): Promise<{ status: number; body: Record<string, unknown> }>;
   /** Restore or delete the disk a shrink kept (the caller already checked origin, JSON and `confirm: true`). Absent = the route is a 404. */
   previousDisk?(action: "restore" | "delete"): Promise<{ status: number; body: Record<string, unknown> }>;
+  /** Stop the local engine and quit the app (the caller already checked origin, JSON and `confirm: true`). Absent = the route is a 404. */
+  shutdown?(): { status: number; body: Record<string, unknown> };
 }
 
 const MAX_BODY_BYTES = 4096;
@@ -248,6 +250,17 @@ export function createFrontServer(opts: FrontServerOptions): FrontServer {
         if (body.confirm !== true) return sendJson(res, 400, { error: "confirm_required", message: "Confirm the change to the previous disk." });
         if (body.action !== "restore" && body.action !== "delete") return sendJson(res, 400, { error: "invalid_action", message: "action must be restore or delete." });
         const r = await bridge.previousDisk(body.action);
+        return sendJson(res, r.status, r.body);
+      }
+      if (pathname === "/desktop/v1/shutdown" && bridge.shutdown) {
+        if (req.method !== "POST") return sendJson(res, 405, { error: "method_not_allowed" });
+        const origin = req.headers.origin;
+        if (typeof origin !== "string" || !origins.has(origin.toLowerCase())) return sendJson(res, 403, { error: "forbidden_origin" });
+        if (!(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) return sendJson(res, 415, { error: "json_required" });
+        const body = await readJsonBody(req);
+        if (!body) return sendJson(res, 400, { error: "bad_request", message: "Expected a small JSON object." });
+        if (body.confirm !== true) return sendJson(res, 400, { error: "confirm_required", message: "Confirm that the workspace will stop and the app will quit." });
+        const r = bridge.shutdown();
         return sendJson(res, r.status, r.body);
       }
       sendJson(res, 404, { error: "not_found" });
