@@ -52,6 +52,8 @@ export interface DiskGrowOptions {
   grow_unsupported_reason?: string;
   /** Space in use inside the machine, null when the engine did not answer. */
   used_bytes: number | null;
+  /** Size of the filesystem inside the machine (what the workspace can really use), null when the engine did not answer. */
+  fs_bytes: number | null;
   /** Smallest size a shrink may target, null when unknown. */
   min_gib: number | null;
   shrink_supported: boolean;
@@ -69,7 +71,7 @@ export interface DiskGrowDeps {
   /** Start the workspace again. Runs after a failure too, so no outcome leaves the workspace down. */
   restart(id: string): Promise<boolean>;
   /** Read the current size and host free space without a target (for the picker). */
-  read(id: string, light?: boolean): Promise<{ currentGiB: number | null; hostFreeBytes: number | null; usedBytes?: number | null; minGiB?: number | null }>;
+  read(id: string, light?: boolean): Promise<{ currentGiB: number | null; hostFreeBytes: number | null; usedBytes?: number | null; fsBytes?: number | null; minGiB?: number | null }>;
   /** Shrink availability and the kept disk. Absent = this build has no shrink. */
   shrinkState?(id: string): Promise<ShrinkState>;
   /** Shrink by rebuilding the machine. Absent = this build has no shrink (a smaller size is refused). */
@@ -118,7 +120,7 @@ export class DiskGrower {
   async options(id: string): Promise<DiskGrowOptions> {
     const read = await this.deps.read(id, this.current(id).state === "running");
     const { currentGiB, hostFreeBytes } = read;
-    const facts = { used_bytes: read.usedBytes ?? null, min_gib: read.minGiB ?? null };
+    const facts = { used_bytes: read.usedBytes ?? null, fs_bytes: read.fsBytes ?? null, min_gib: read.minGiB ?? null };
     if (this.deps.supported && !this.deps.supported()) {
       return {
         current_gib: currentGiB, host_free_bytes: hostFreeBytes, options_gib: [], max_gib: MAX_DISK_GIB, grow_supported: false, grow_unsupported_reason: GROW_UNSUPPORTED_REASON,
