@@ -1,0 +1,25 @@
+name: AWInput helper
+
+# The helper is Swift and only builds on macOS, so PRs that touch it get a real macOS job: compile, then prove it
+# refuses a peer that is not AW Desktop (card 43e5bf3b). Ad-hoc signed here; the release job signs it for real.
+on:
+  pull_request:
+    paths:
+      - "helpers/awinput/**"
+      - "build/*awinput*"
+      - ".github/workflows/awinput-ci.yml"
+
+jobs:
+  awinput:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build AWInput (ad-hoc)
+        run: bash build/build-awinput.sh "$RUNNER_TEMP/out"
+      - name: Unauthorized peers are rejected, nothing leaks, bad directory refused
+        run: bash build/awinput-peer-test.sh "$RUNNER_TEMP/out/AWInput.app"
+      - name: Entitlements are empty and hardened runtime is on
+        run: |
+          codesign -dvvv "$RUNNER_TEMP/out/AWInput.app" 2>&1 | grep -E "flags=0x[0-9a-f]+\(.*runtime"
+          test "$(codesign -d --entitlements - --xml "$RUNNER_TEMP/out/AWInput.app" 2>/dev/null | grep -c '<key>')" = 0

@@ -32,6 +32,10 @@ export interface DesktopBridge {
   previousDisk?(action: "restore" | "delete"): Promise<{ status: number; body: Record<string, unknown> }>;
   /** Stop the local engine and quit the app (the caller already checked origin, JSON and `confirm: true`). Absent = the route is a 404. */
   shutdown?(): { status: number; body: Record<string, unknown> };
+  /** Live macOS permission status from the AWInput helper. Never prompts. Absent = the route is a 404. */
+  permissions?(): Promise<unknown>;
+  /** Re-fire a permission prompt or open its System Settings pane (the caller already checked origin, JSON and `confirm: true`). */
+  requestPermission?(permission: unknown): Promise<{ status: number; body: Record<string, unknown> }>;
 }
 
 const MAX_BODY_BYTES = 4096;
@@ -261,6 +265,21 @@ export function createFrontServer(opts: FrontServerOptions): FrontServer {
         if (!body) return sendJson(res, 400, { error: "bad_request", message: "Expected a small JSON object." });
         if (body.confirm !== true) return sendJson(res, 400, { error: "confirm_required", message: "Confirm that the workspace will stop and the app will quit." });
         const r = bridge.shutdown();
+        return sendJson(res, r.status, r.body);
+      }
+      if (pathname === "/desktop/v1/permissions" && bridge.permissions) {
+        if (req.method !== "GET") return sendJson(res, 405, { error: "method_not_allowed" });
+        return sendJson(res, 200, await bridge.permissions());
+      }
+      if (pathname === "/desktop/v1/permissions/request" && bridge.requestPermission) {
+        if (req.method !== "POST") return sendJson(res, 405, { error: "method_not_allowed" });
+        const origin = req.headers.origin;
+        if (typeof origin !== "string" || !origins.has(origin.toLowerCase())) return sendJson(res, 403, { error: "forbidden_origin" });
+        if (!(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) return sendJson(res, 415, { error: "json_required" });
+        const body = await readJsonBody(req);
+        if (!body) return sendJson(res, 400, { error: "bad_request", message: "Expected a small JSON object." });
+        if (body.confirm !== true) return sendJson(res, 400, { error: "confirm_required", message: "Confirm that you want to be asked again." });
+        const r = await bridge.requestPermission(body.permission);
         return sendJson(res, r.status, r.body);
       }
       sendJson(res, 404, { error: "not_found" });

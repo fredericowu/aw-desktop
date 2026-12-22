@@ -3,6 +3,7 @@ import type { AuthState } from "../shared/types";
 import { Splash } from "./screens/Splash";
 import { AuthScreen } from "./screens/AuthScreen";
 import { Picker } from "./screens/Picker";
+import { PermissionsSetup } from "./screens/PermissionsSetup";
 
 const INITIAL: AuthState = { stage: "splash", user: null, error: null, apex: "" };
 
@@ -21,7 +22,12 @@ export default function App() {
     case "forgot-password":
       return <AuthScreen state={state} />;
     case "picker":
-      return <Picker state={state} />;
+      return (
+        <>
+          <Picker state={state} />
+          <PermissionsSetup />
+        </>
+      );
     case "loading-workspace":
       return <Splash label="Opening your workspace…" />;
     default:

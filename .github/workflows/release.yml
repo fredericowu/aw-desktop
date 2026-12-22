@@ -139,6 +139,31 @@ jobs:
           rm -f "$RUNNER_TEMP/csc/combined.pem"
           echo "CSC_LINK=$RUNNER_TEMP/csc/cert-legacy.p12" >> "$GITHUB_ENV"
 
+      - name: Build + sign AWInput (Developer ID, own entitlements)
+        # The nested helper that holds Accessibility + Screen Recording. Signed here, not by electron-builder,
+        # so it keeps its own empty entitlements; the signing identity is the same one as the app so the grants
+        # survive updates (designated requirement = identifier + team, no cdhash). Needs a signing cert: an
+        # unsigned build ships no helper and the Permissions panel shows Unknown.
+        if: env.CSC_LINK_RAW != ''
+        run: |
+          kc="$RUNNER_TEMP/awinput.keychain-db"
+          kcpw="$(openssl rand -hex 16)"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          security import "$RUNNER_TEMP/csc/cert-legacy.p12" -k "$kc" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpw" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          identity="$(security find-identity -v -p codesigning "$kc" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+          test -n "$identity"
+          bash build/build-awinput.sh resources/awinput "$identity"
+          security delete-keychain "$kc"
+
+      - name: Build AWInput (ad-hoc, unsigned build only)
+        # No cert: still bundle a helper so electron-builder finds it. It can never hold a persistent grant.
+        if: env.CSC_LINK_RAW == ''
+        run: bash build/build-awinput.sh resources/awinput
+
       - name: Build + package
         # Always publishes to the GitHub Release on a tag push — signing
         # (CSC_LINK) and notarization (ASC_*) stay independently gated
@@ -151,6 +176,12 @@ jobs:
         # and carry the VM entitlements. Skipped for an unsigned build (no CSC_LINK).
         if: env.CSC_LINK_RAW != ''
         run: bash build/verify-engine-signing.sh "dist/mac-arm64/AW Desktop.app"
+
+      - name: Verify nested AWInput signing (pinned requirement + entitlements)
+        # Fails the release when the grant-surviving identity drifts: identifier, team, hardened runtime,
+        # no cdhash in the requirement, empty entitlements. Prints CDHash and requirement as update evidence.
+        if: env.CSC_LINK_RAW != ''
+        run: bash build/verify-awinput-signing.sh "dist/mac-arm64/AW Desktop.app"
 
       - name: Notarize + staple DMG, verify, publish
         # electron-builder signs the DMG (dmg.sign) but only the .app is

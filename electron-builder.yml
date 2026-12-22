@@ -27,6 +27,15 @@ mac:
     - zip
   hardenedRuntime: true
   gatekeeperAssess: false
+  # AWInput.app (helpers/awinput, card 43e5bf3b) holds the Accessibility and Screen Recording grants. The release
+  # workflow builds it and signs it itself with its own empty entitlements, BEFORE electron-builder runs, so it
+  # lands at <app>/Contents/Helpers/AWInput.app and electron-builder must not re-sign it with the app entitlements.
+  # build/verify-awinput-signing.sh fails the release if that ever drifts.
+  extraFiles:
+    - from: resources/awinput/AWInput.app
+      to: Helpers/AWInput.app
+  signIgnore:
+    - "Contents/Helpers/AWInput\\.app"
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
   # Container engine (scripts/fetch-engine.sh), mac only: Windows has no such bundle. Copied as-is

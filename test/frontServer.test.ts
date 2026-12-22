@@ -245,6 +245,7 @@ describe("desktop bridge (/desktop/v1)", () => {
   let requested = 0;
   let reclaimed = 0;
   let shutdowns = 0;
+  const permRequests: unknown[] = [];
   let preflighted = 0;
   const grown: number[] = [];
   const confirms: boolean[] = [];
@@ -282,6 +283,11 @@ describe("desktop bridge (/desktop/v1)", () => {
         shutdown: () => {
           shutdowns++;
           return { status: 202, body: { ok: true } };
+        },
+        permissions: async () => ({ supported: true, rows: [{ key: "accessibility", status: "missing" }] }),
+        requestPermission: async (permission: unknown) => {
+          permRequests.push(permission);
+          return permission === "accessibility" || permission === "screen" ? { status: 200, body: { result: "prompted" } } : { status: 400, body: { error: "invalid_permission" } };
         },
       },
     });
@@ -440,6 +446,43 @@ describe("desktop bridge (/desktop/v1)", () => {
       expect(r.status).toBe(202);
       expect(JSON.parse(r.body)).toEqual({ ok: true });
       expect(shutdowns).toBe(1);
+    });
+  });
+  describe("permissions", () => {
+    const okH = () => ({ origin: origin(), "content-type": "application/json" });
+    const post = (headers: Record<string, string>, body: string, method = "POST") => get(dPort, "/desktop/v1/permissions/request", { method, headers, body });
+    it("GET answers the live status and refuses other methods", async () => {
+      const r = await get(dPort, "/desktop/v1/permissions");
+      expect(r.status).toBe(200);
+      expect(JSON.parse(r.body).rows[0].status).toBe("missing");
+      expect((await get(dPort, "/desktop/v1/permissions", { method: "POST", headers: okH(), body: "{}" })).status).toBe(405);
+    });
+    it("request is guarded by Origin, JSON type, method and confirm:true; nothing runs when refused", async () => {
+      permRequests.length = 0;
+      const body = JSON.stringify({ permission: "screen", confirm: true });
+      expect((await post({ origin: "http://evil.com", "content-type": "application/json" }, body)).status).toBe(403);
+      expect((await post({ "content-type": "application/json" }, body)).status).toBe(403);
+      expect((await post({ origin: origin(), "content-type": "text/plain" }, body)).status).toBe(415);
+      expect((await post(okH(), body, "GET")).status).toBe(405);
+      expect((await post(okH(), JSON.stringify({ permission: "screen" }))).status).toBe(400);
+      expect((await post(okH(), "not json")).status).toBe(400);
+      expect(permRequests).toEqual([]);
+    });
+    it("a confirmed request reaches the bridge with the permission and never reports granted", async () => {
+      permRequests.length = 0;
+      const r = await post(okH(), JSON.stringify({ permission: "screen", confirm: true }));
+      expect(r.status).toBe(200);
+      expect(JSON.parse(r.body)).toEqual({ result: "prompted" });
+      expect(permRequests).toEqual(["screen"]);
+      expect((await post(okH(), JSON.stringify({ permission: "camera", confirm: true }))).status).toBe(400);
+    });
+    it("a bridge without permissions 404s both paths", async () => {
+      const p = await freePort();
+      const bare = createFrontServer({ uiPort: p, apiPort, staticDir: join(dir, "ui"), desktop: { about: async () => ({}), requestUpgrade: () => ({ status: 202, body: {} }) } });
+      await bare.listen();
+      expect((await get(p, "/desktop/v1/permissions")).status).toBe(404);
+      expect((await get(p, "/desktop/v1/permissions/request", { method: "POST", headers: { origin: `http://127.0.0.1:${p}`, "content-type": "application/json" }, body: "{}" })).status).toBe(404);
+      await bare.close();
     });
   });
   it("a bridge without the engine methods 404s those paths", async () => {
