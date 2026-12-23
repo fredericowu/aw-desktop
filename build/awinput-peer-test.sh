@@ -3,7 +3,7 @@
 # usage: awinput-peer-test.sh <AWInput.app>
 set -euo pipefail
 app="${1:?usage: awinput-peer-test.sh <AWInput.app>}"
-dir="$(mktemp -d /tmp/awi.XXXXXX)"; chmod 700 "$dir"
+dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/awi.XXXXXX")"; chmod 700 "$dir"
 sock="$dir/s"
 "$app/Contents/MacOS/AWInput" --socket "$sock" 2>"$dir/log" &
 pid=$!
