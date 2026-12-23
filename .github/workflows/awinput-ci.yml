@@ -9,9 +9,14 @@ on:
       - "build/*awinput*"
       - ".github/workflows/awinput-ci.yml"
 
+permissions:
+  contents: read
+
 jobs:
   awinput:
-    runs-on: macos-15
+    # Same-repo PRs only: the self-hosted Mac mini must never execute fork code (public repo).
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, mac-mini]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
