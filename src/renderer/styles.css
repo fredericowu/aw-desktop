@@ -278,3 +278,8 @@ button.secondary:disabled {
   color: #3fb950;
   font-size: 13px;
 }
+
+.perm-setup { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.45); z-index: 50; }
+.perm-setup-card { max-width: 480px; padding: 20px; border-radius: 12px; background: #fff; color: #111; }
+.perm-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 12px 0; }
+.perm-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }

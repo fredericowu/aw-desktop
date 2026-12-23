@@ -17,7 +17,9 @@ import { platformFor } from "./enginePlatform";
 import { DISK_GROW_HOST_RESERVE_BYTES, PodmanCommandError, UpgradeFailedError, WORKSPACE_IMAGE, pinnedImage, upgradeAvailable } from "./localRuntime";
 import { DiskGrower, minDiskGiB } from "./diskGrow";
 import { WINDOWS_VM, hostFacts, vmFactsFromInspect, type VmFacts } from "./aboutFacts";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { AwInputClient, defaultLaunch } from "./awinput";
+import { markSetupSeen, setupNeeded, setupSeen } from "./awinputSetup";
 import { LocalWorkspaces, cachedIdentityPublicKey, identityPublicKey } from "./localWorkspaces";
 import { createBannerView } from "./bannerView";
 import { RecoveryBanner } from "./recoveryBanner";
@@ -516,6 +518,19 @@ async function engineBlock(id: string) {
   };
 }
 
+/** AWInput: the nested, Developer ID signed helper that holds Accessibility and Screen Recording (card 43e5bf3b). */
+const awInput = new AwInputClient({
+  platform: process.platform,
+  helperApp: () => {
+    if (!app.isPackaged || process.platform !== "darwin") return null;
+    const p = join(process.resourcesPath ?? "", "..", "Helpers", "AWInput.app");
+    return existsSync(p) ? p : null;
+  },
+  socketDir: () => join(app.getPath("userData"), "awinput"),
+  launch: defaultLaunch,
+});
+const setupFile = (): string => join(app.getPath("userData"), "awinput-setup.json");
+
 /** Loopback /desktop/v1/* bridge for one local workspace (Settings > About). Reads only; the upgrade hook merely
  * asks the Picker to open its existing confirm modal, so a forged request can never start an upgrade. */
 function desktopBridge(id: string) {
@@ -546,6 +561,8 @@ function desktopBridge(id: string) {
       return enginePreflight.run(id, engineProbe(id));
     },
     reclaimSpace: () => reclaimSpace(id),
+    permissions: () => awInput.snapshot(),
+    requestPermission: (permission: unknown) => awInput.request(permission),
     diskInfo: async () => ({ ...(await diskGrower.options(id)), status: diskGrower.current(id) }),
     growDisk: (gib: number, opts?: { confirmShrink?: boolean }) => growDisk(id, gib, opts),
     previousDisk: (action: "restore" | "delete") => previousDisk(id, action),
@@ -602,6 +619,18 @@ function startLocalSupervisor(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle("aw:getState", () => state);
+  ipcMain.handle("aw:permissions", async () => {
+    const snapshot = await awInput.snapshot();
+    return { snapshot, setupNeeded: setupNeeded(snapshot, { packaged: app.isPackaged, seen: setupSeen(setupFile()) }) };
+  });
+  ipcMain.handle("aw:permissionsRequest", (_e, key: unknown) => awInput.request(key));
+  ipcMain.handle("aw:permissionsSetupDone", () => {
+    try {
+      markSetupSeen(setupFile());
+    } catch {
+      /* worst case the step is offered once more */
+    }
+  });
   ipcMain.handle("aw:takePendingUpgrade", () => {
     const id = pendingUpgrade;
     pendingUpgrade = null;
@@ -888,6 +917,14 @@ function buildAppMenu(): void {
 }
 
 app.whenReady().then(async () => {
+  // Evidence run (card 43e5bf3b): `AW Desktop --awinput-selftest` prints whether each grant WORKS and quits. Only the
+  // person running the app can pass it; the web bridge has no such route.
+  if (process.argv.includes("--awinput-selftest")) {
+    const out = { accessibility: await awInput.selftest("accessibility"), screen: await awInput.selftest("screen"), status: await awInput.snapshot() };
+    process.stdout.write(JSON.stringify(out) + "\n");
+    app.exit(0);
+    return;
+  }
   registerProtocolHandler();
   registerIpcHandlers();
   buildAppMenu();

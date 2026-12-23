@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- Deliberately empty: Accessibility and Screen Recording are TCC grants, not entitlements. No JIT, no
+     unsigned memory, no DYLD variables, no library-validation opt-out. build/verify-awinput-signing.sh pins this. -->
+<dict/>
+</plist>

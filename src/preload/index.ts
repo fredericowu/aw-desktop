@@ -4,6 +4,9 @@ import type { AwBridge, AuthState, BootstrapProgress, WorkspaceInfo } from "../s
 const bridge: AwBridge = {
   host: process.platform === "win32" ? "pc" : "mac",
   getState: () => ipcRenderer.invoke("aw:getState"),
+  permissions: () => ipcRenderer.invoke("aw:permissions"),
+  requestPermission: (key) => ipcRenderer.invoke("aw:permissionsRequest", key),
+  permissionsSetupDone: () => ipcRenderer.invoke("aw:permissionsSetupDone"),
   login: (email, password) => ipcRenderer.invoke("aw:login", email, password),
   signup: (email, password) => ipcRenderer.invoke("aw:signup", email, password),
   startEmailCode: (email) => ipcRenderer.invoke("aw:startEmailCode", email),

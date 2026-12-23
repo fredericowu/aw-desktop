@@ -86,6 +86,12 @@ export interface SessionResult {
  * the renderer never talks to aw-backend directly (see SKILL note on the
  * SameSite cookie gotcha: a renderer-origin fetch silently drops it). */
 export interface AwBridge {
+  /** Live macOS permission rows plus whether the one-time guided step should be offered. Never prompts. */
+  permissions?(): Promise<{ snapshot: import("./permissions").PermissionsSnapshot; setupNeeded: boolean }>;
+  /** Re-fire a prompt or open the matching System Settings pane; user-initiated only. */
+  requestPermission?(key: import("./permissions").PermissionKey): Promise<{ status: number; body: Record<string, unknown> }>;
+  /** The guided step was answered or skipped: do not offer it again. */
+  permissionsSetupDone?(): Promise<void>;
   /** Which kind of computer this is, for copy only ("this Mac" / "this PC"). Absent = mac. */
   host?: "mac" | "pc";
   getState(): Promise<AuthState>;
