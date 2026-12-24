@@ -1,0 +1,25 @@
+name: Sparse probe
+on: pull_request
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: probe
+        run: |
+          d=$(mktemp -d); echo "dir=$d"; df -h "$d" | tail -1; diskutil info "$d" | grep -i "file system\|Type (Bundle)" || true
+          node -e '
+          const fs=require("fs"),p=require("path");const d=process.argv[1];
+          const bl=f=>fs.statSync(f).blocks*512+"/"+fs.statSync(f).size;
+          const c=p.join(d,"control");fs.writeFileSync(c,"");fs.truncateSync(c,8<<20);console.log("control",bl(c));
+          const a=p.join(d,"a");let fd=fs.openSync(a,"w");fs.writeSync(fd,Buffer.alloc(65536,1),0,65536,0);fs.closeSync(fd);fs.truncateSync(a,8<<20);console.log("write64k+truncate",bl(a));
+          const b=p.join(d,"b");fd=fs.openSync(b,"w");fs.writeSync(fd,Buffer.alloc(65536,1),0,65536,0);fs.ftruncateSync(fd,8<<20);fs.closeSync(fd);console.log("write64k+ftruncate-before-close",bl(b));
+          const e=p.join(d,"e");fd=fs.openSync(e,"w");fs.ftruncateSync(fd,8<<20);fs.writeSync(fd,Buffer.alloc(65536,1),0,65536,0);fs.closeSync(fd);console.log("ftruncate-first+write64k",bl(e));
+          const g=p.join(d,"g");fd=fs.openSync(g,"w");fs.writeSync(fd,Buffer.alloc(65536,1),0,65536,0);fs.closeSync(fd);console.log("write64k only",bl(g));
+          const h=p.join(d,"h");fd=fs.openSync(h,"w");fs.writeSync(fd,Buffer.alloc(65536,1),0,65536,0);fs.writeSync(fd,Buffer.alloc(65536,1),0,65536,(8<<20)-65536);fs.closeSync(fd);console.log("write at 0 and at end (hole between)",bl(h));
+          ' "$d"
+          cp -c "$d/a" "$d/a.clone" 2>/dev/null; cp "$d/a" "$d/a.cp"; node -e 'const fs=require("fs");for(const f of process.argv.slice(2)){const s=fs.statSync(f);console.log(f.split("/").pop(),s.blocks*512,s.size)}' "$d/a.cp"
+          rsync --version | head -1; rsync -S "$d/a" "$d/a.rs" 2>&1 | head -2; node -e 'const fs=require("fs");const s=fs.statSync(process.argv[1]);console.log("rsync -S",s.blocks*512,s.size)' "$d/a.rs" || true
