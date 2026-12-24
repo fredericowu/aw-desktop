@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { AwBridge, AuthState, BootstrapProgress, WorkspaceInfo } from "../shared/types";
+import type { AwBridge, AuthState, BootstrapProgress, StorageProgress, WorkspaceInfo } from "../shared/types";
 
 const bridge: AwBridge = {
   host: process.platform === "win32" ? "pc" : "mac",
@@ -15,7 +15,18 @@ const bridge: AwBridge = {
   pickWorkspace: (slug) => ipcRenderer.invoke("aw:pickWorkspace", slug),
   listWorkspaces: () => ipcRenderer.invoke("aw:listWorkspaces"),
   preflight: () => ipcRenderer.invoke("aw:preflight"),
-  createLocalWorkspace: (name) => ipcRenderer.invoke("aw:createLocalWorkspace", name),
+  createLocalWorkspace: (name, storageRoot) => ipcRenderer.invoke("aw:createLocalWorkspace", name, storageRoot),
+  storageInfo: (slug) => ipcRenderer.invoke("aw:storageInfo", slug),
+  storageVolumes: () => ipcRenderer.invoke("aw:storageVolumes"),
+  storageChooseFolder: () => ipcRenderer.invoke("aw:storageChooseFolder"),
+  storageCheck: (slug, root) => ipcRenderer.invoke("aw:storageCheck", slug, root),
+  storageMove: (slug, root) => ipcRenderer.invoke("aw:storageMove", slug, root),
+  storageDeletePrevious: (slug) => ipcRenderer.invoke("aw:storageDeletePrevious", slug),
+  onStorageProgress: (cb: (p: StorageProgress) => void) => {
+    const listener = (_event: unknown, next: StorageProgress) => cb(next);
+    ipcRenderer.on("aw:storage-progress", listener);
+    return () => ipcRenderer.removeListener("aw:storage-progress", listener);
+  },
   finishLocalSetup: (slug) => ipcRenderer.invoke("aw:finishLocalSetup", slug),
   upgradeLocalWorkspace: (slug) => ipcRenderer.invoke("aw:upgradeLocalWorkspace", slug),
   removeLocalWorkspace: (slug) => ipcRenderer.invoke("aw:removeLocalWorkspace", slug),

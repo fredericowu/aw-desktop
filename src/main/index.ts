@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { decideActivate } from "./dockActivate";
-import { app, clipboard, ipcMain, powerMonitor, BrowserWindow, Menu } from "electron";
+import { app, clipboard, dialog, ipcMain, powerMonitor, BrowserWindow, Menu } from "electron";
 import { APEX, CONSOLE_BASE, workspaceUrl } from "./config";
 import * as api from "./apiClient";
 import { ApiError } from "./apiClient";
@@ -24,6 +24,7 @@ import { LocalWorkspaces, cachedIdentityPublicKey, identityPublicKey } from "./l
 import { createBannerView } from "./bannerView";
 import { RecoveryBanner } from "./recoveryBanner";
 import { LocalLimitReachedError } from "./localRegistry";
+import { MoveError } from "./storage";
 import { openIfCurrent, SessionScope, type SessionHandle, SetupSlot, scopedExclusive } from "./localBootstrap";
 import { advance, complete, fail, startProgress } from "../shared/bootstrapState";
 import { ENGINE_PREFLIGHT_COPY, UPGRADE_COPY, reclaimedCopy } from "../shared/errorCopy";
@@ -751,7 +752,7 @@ function registerIpcHandlers(): void {
   const BUSY = { ok: false, error: BUSY_MESSAGE, code: "bootstrap_running" } as const;
 
   // Cap is enforced HERE (main process), per signed-in account, before anything is created.
-  ipcMain.handle("aw:createLocalWorkspace", async (_e, name: string): Promise<ApiResult<WorkspaceInfo>> => {
+  ipcMain.handle("aw:createLocalWorkspace", async (_e, name: string, storageRoot?: string): Promise<ApiResult<WorkspaceInfo>> => {
     if (!currentToken) return { ok: false, error: "session_lost" };
     const sub = currentSub();
     if (!sub) return { ok: false, error: "session_lost" };
@@ -763,6 +764,15 @@ function registerIpcHandlers(): void {
         if (!scope.isCurrent()) return { ok: false, error: "session_lost" };
         if (!pre.ok) return { ok: false, error: pre.message, code: pre.code };
         const ws = await local.registry.create(sub, name);
+        if (typeof storageRoot === "string" && storageRoot) {
+          // First-run storage choice: folders, marker and links exist before the first start. A refusal undoes the new row.
+          try {
+            await local.prepareStorage(ws.id, storageRoot);
+          } catch (err) {
+            local.registry.remove(ws.id);
+            return { ok: false, error: err instanceof MoveError ? err.message : "That location cannot be used.", code: err instanceof MoveError ? err.code : "storage_failed" };
+          }
+        }
         const row = local_row(ws.id);
         if (!scope.isCurrent()) return { ok: true, data: row };
         handOff();
@@ -850,6 +860,66 @@ function registerIpcHandlers(): void {
         if (local.registry.get(id)) liveAuthWindow()?.webContents.send("aw:workspace-status", local_row(id));
       }
     });
+  });
+
+  // ---- storage location (card 4405bf3b): per-workspace data on another drive ----
+  ipcMain.handle("aw:storageInfo", (_e, id: string) => {
+    const ws = local.registry.get(id);
+    if (!ws || ws.sub !== currentSub()) return null;
+    return local.storageInfo(id);
+  });
+  ipcMain.handle("aw:storageVolumes", () => local.storageVolumes());
+  ipcMain.handle("aw:storageChooseFolder", async () => {
+    const win = liveAuthWindow();
+    const opts = { title: "Choose where to keep workspace data", properties: ["openDirectory", "createDirectory"] as Array<"openDirectory" | "createDirectory">, defaultPath: existsSync("/Volumes") ? "/Volumes" : undefined };
+    const r = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+    return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
+  });
+  ipcMain.handle("aw:storageCheck", async (_e, id: string | null, root: string) => {
+    if (id) {
+      const ws = local.registry.get(id);
+      if (!ws || ws.sub !== currentSub()) return { ok: false, code: "unknown_workspace", message: "Unknown workspace." };
+    }
+    try {
+      return await local.checkStorageTarget(id, root);
+    } catch (err) {
+      return { ok: false, code: "check_failed", message: err instanceof Error ? err.message : "Could not check that location." };
+    }
+  });
+  // The move claims the setup slot for its whole run, so it can never race a start, upgrade, grow or remove. Only this workspace stops.
+  ipcMain.handle("aw:storageMove", async (_e, id: string, root: string | null): Promise<ApiResult<{ location: "default" | "external" }>> => {
+    if (!currentToken) return { ok: false, error: "session_lost" };
+    return scopedExclusive<ApiResult<{ location: "default" | "external" }>>(setupSlot, sessionScope, { ok: false, error: BUSY_MESSAGE }, async () => {
+      const ws = local.registry.get(id);
+      if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
+      try {
+        const key = cachedIdentityPublicKey() ?? (await identityPublicKey());
+        const storage = await local.moveStorage(id, root, key, (p) => liveAuthWindow()?.webContents.send("aw:storage-progress", { slug: id, ...p }), () => {
+          // Called once the checks passed, right before the workspace stops.
+          if (shellLocalPort === ws.uiPort) {
+            shellWindow?.close();
+            shellWindow = null;
+            shellLocalPort = null;
+          }
+        });
+        return { ok: true, data: { location: storage ? "external" : "default" } };
+      } catch (err) {
+        void logFailure("storage_move", err);
+        if (err instanceof MoveError) return { ok: false, error: err.message, code: err.code };
+        return { ok: false, error: "The move failed. Nothing was changed.", code: "move_failed" };
+      } finally {
+        if (local.registry.get(id)) liveAuthWindow()?.webContents.send("aw:workspace-status", local_row(id));
+      }
+    });
+  });
+  ipcMain.handle("aw:storageDeletePrevious", async (_e, id: string): Promise<ApiResult<{ removed: number }>> => {
+    const ws = local.registry.get(id);
+    if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
+    try {
+      return { ok: true, data: { removed: local.deletePreviousStorage(id) } };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : "Could not delete the old copy." };
+    }
   });
 
   ipcMain.handle("aw:logout", () => logout());

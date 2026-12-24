@@ -618,6 +618,11 @@ export class LocalRuntime {
   private readonly diskFile: (home: string) => number | null;
   private readonly machineDisk: (home: string, machine: string) => number | null;
 
+  /** The roots this runtime was built with (read-only view for the storage code). */
+  get config(): Readonly<RuntimeConfig> {
+    return this.cfg;
+  }
+
   constructor(
     private readonly cfg: RuntimeConfig,
     deps: RuntimeDeps = {},

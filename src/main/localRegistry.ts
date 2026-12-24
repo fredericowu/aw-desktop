@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { WORKSPACE_IMAGE } from "./localRuntime";
+import type { PreviousStorage, WorkspaceStorage } from "./storage";
 
 export const FIRST_LOCAL_PORT = 9031;
 /** Port of the live/hosted workspace core on a machine; never ours. */
@@ -24,6 +25,10 @@ export interface LocalWorkspace {
   cloud: "none";
   /** Core image this workspace runs. Its bind-mounted source is seeded from it at creation, and only an explicit in-place upgrade (LocalRuntime.upgrade) changes it. Absent = created before per-workspace pinning (LEGACY_WORKSPACE_IMAGE). */
   image?: string;
+  /** Present when this workspace's data lives on another drive (card 4405bf3b). Absent = the default folders under ~. */
+  storage?: WorkspaceStorage;
+  /** Copies a move left behind; only an explicit user action deletes them. */
+  previousStorage?: PreviousStorage;
 }
 
 export interface RegistryFile {
@@ -264,6 +269,26 @@ export class LocalRegistry {
     if (next.length === f.workspaces.length) return false;
     this.save({ ...f, workspaces: next });
     return true;
+  }
+
+  /** Persist where a workspace's data lives and the copies kept (both authoritative: undefined = none). `storage` undefined = default disk. */
+  setStorage(id: string, storage: WorkspaceStorage | undefined, previous?: PreviousStorage): void {
+    const f = this.load();
+    if (!f.workspaces.some((w) => w.id === id)) throw new Error(`unknown local workspace ${id}`);
+    this.save({
+      ...f,
+      workspaces: f.workspaces.map((w) => {
+        if (w.id !== id) return w;
+        const { storage: _s, previousStorage: _p, ...rest } = w;
+        return { ...rest, ...(storage ? { storage } : {}), ...(previous ? { previousStorage: previous } : {}) };
+      }),
+    });
+  }
+
+  /** Forget the kept copies once the user deleted them. */
+  clearPreviousStorage(id: string): void {
+    const f = this.load();
+    this.save({ ...f, workspaces: f.workspaces.map((w) => { if (w.id !== id) return w; const { previousStorage: _p, ...rest } = w; return rest; }) });
   }
 
   /** Persist the core image a workspace is pinned to (set once an upgrade has been verified healthy). */

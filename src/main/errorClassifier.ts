@@ -11,6 +11,8 @@ export interface ClassifiedError {
 // Order matters: first match wins. Engine stderr changes between versions, so every rule is
 // deliberately narrow. Anything unmatched falls to start_failed, never a specific wrong message.
 const RULES: Array<[FailureCode, RegExp]> = [
+  // First: thrown by assertStorageReady before anything is created.
+  ["storage_unavailable", /storage_unavailable:/],
   ["low_disk", /no space left on device|disk quota exceeded|not enough (free )?(disk )?space|ENOSPC/i],
   ["low_memory", /cannot allocate memory|out of memory|not enough memory|ENOMEM|insufficient memory/i],
   // Our own runner's deadline (Windows: WSL can hang instead of failing). Before the generic rules so a timeout whose
