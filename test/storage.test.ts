@@ -122,8 +122,12 @@ describe("sparse copy and verify", () => {
     expect(bytes).toBe(statSync(src).size);
     expect(statSync(dst).size).toBe(statSync(src).size);
     expect(readFileSync(dst).equals(readFileSync(src))).toBe(true);
-    // Zero blocks were skipped: allocated size is a small fraction of the logical size (filesystem permitting holes).
-    expect(statSync(dst).blocks * 512).toBeLessThan(statSync(dst).size);
+    // Zero blocks were skipped: allocated size is below the logical size, on filesystems that keep holes at all
+    // (the probe below decides; some CI volumes do not, and then there is nothing to assert).
+    const probe = join(d, "probe");
+    writeFileSync(probe, "");
+    ftruncateSync(openSync(probe, "r+"), 8 * 1024 * 1024);
+    if (statSync(probe).blocks * 512 < statSync(probe).size) expect(statSync(dst).blocks * 512).toBeLessThan(statSync(dst).size);
   });
   it("compareTree is null for a faithful copy and names the first difference otherwise", async () => {
     const base = tmp();
