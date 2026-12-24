@@ -106,7 +106,19 @@ export interface AwBridge {
   preflight(): Promise<PreflightResult>;
   /** Cap check (main process) + register a standalone local workspace + bring it up.
    * 402 `plan_limit_local_workspaces` when the signed-in user is at the cap. */
-  createLocalWorkspace(name: string): Promise<ApiResult<WorkspaceInfo>>;
+  createLocalWorkspace(name: string, storageRoot?: string): Promise<ApiResult<WorkspaceInfo>>;
+  /** Storage location (per workspace). Absent on older test bridges. */
+  storageInfo?(slug: string): Promise<StorageInfo | null>;
+  storageVolumes?(): Promise<StorageVolume[]>;
+  /** Native folder picker; null when cancelled. */
+  storageChooseFolder?(): Promise<string | null>;
+  /** Dry-run checks for a destination; slug null = a workspace about to be created. */
+  storageCheck?(slug: string | null, root: string): Promise<StorageCheck>;
+  /** Move one workspace's data (null = back to the default disk). Resolves when the workspace is running again. */
+  storageMove?(slug: string, root: string | null): Promise<ApiResult<{ location: "default" | "external" }>>;
+  /** Explicit delete of the copies a move kept. */
+  storageDeletePrevious?(slug: string): Promise<ApiResult<{ removed: number }>>;
+  onStorageProgress?(cb: (p: StorageProgress) => void): () => void;
   /** Start (or resume / retry) an existing local workspace and open it. Never creates one. */
   finishLocalSetup(slug: string): Promise<ApiResult<null>>;
   /** Explicit, user-confirmed in-place upgrade of one local workspace to the bundled core (data and apps preserved, rolled back on failure). Progress arrives as a `kind: "upgrade"` bootstrap progress. */
@@ -126,6 +138,31 @@ export interface AwBridge {
   /** A local workspace changed status (supervisor recovery); main sends the updated local row (no hosted API call needed). */
   onWorkspaceStatus(cb: (row: WorkspaceInfo) => void): () => void;
   onStateChanged(cb: (state: AuthState) => void): () => void;
+}
+
+export interface StorageInfo {
+  supported: boolean;
+  location: "default" | "external";
+  root: string | null;
+  /** false when the drive is missing: the workspace will refuse to start until it is back. */
+  available: boolean;
+  reason: string | null;
+  previous: { paths: string[]; at: string } | null;
+  defaultFreeBytes: number | null;
+}
+export interface StorageVolume {
+  name: string;
+  path: string;
+  freeBytes: number | null;
+  fsType: string | null;
+  allowed: boolean;
+}
+export type StorageCheck = { ok: true; freeBytes: number | null; fsType: string | null; neededBytes: number } | { ok: false; code: string; message: string };
+export interface StorageProgress {
+  slug: string;
+  phase: "checking" | "stopping" | "copying" | "verifying" | "switching" | "starting";
+  doneBytes?: number;
+  totalBytes?: number;
 }
 
 export type BootstrapStepId = "machine" | "image" | "postgres" | "redis" | "workspace" | "running";

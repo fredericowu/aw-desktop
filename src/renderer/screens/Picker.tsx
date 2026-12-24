@@ -6,6 +6,7 @@ import type {
   BootstrapProgress,
   WorkspaceInfo,
 } from "../../shared/types";
+import { StorageModal, StoragePicker } from "./Storage";
 import { STEP_LABEL } from "../../shared/bootstrapState";
 import { PHASE_LABEL, UPGRADE_COPY, failureCopy } from "../../shared/errorCopy";
 import {
@@ -33,6 +34,7 @@ type Modal =
 
 type Removal = { ws: WorkspaceInfo; busy: boolean; error: string | null };
 type Upgrade = { ws: WorkspaceInfo; error: string | null };
+type Storage = { ws: WorkspaceInfo };
 
 export function Picker({ state }: { state: AuthState }) {
   const [load, setLoad] = useState<Load>({ phase: "loading" });
@@ -41,6 +43,7 @@ export function Picker({ state }: { state: AuthState }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [removal, setRemoval] = useState<Removal | null>(null);
   const [upgrade, setUpgrade] = useState<Upgrade | null>(null);
+  const [storage, setStorage] = useState<Storage | null>(null);
   // Name typed in Create, kept until the new row shows up in the list. slug is null while the create call is in flight
   // (progress can start before it resolves), then the new workspace's id. Never rendered; only its name is.
   const [created, setCreated] = useState<{ slug: string | null; name: string } | null>(null);
@@ -208,6 +211,7 @@ export function Picker({ state }: { state: AuthState }) {
                     onRemove={() => setRemoval({ ws, busy: false, error: null })}
                     removeDisabled={removal?.busy === true}
                     onUpgrade={() => setUpgrade({ ws, error: null })}
+                    onStorage={window.aw.storageInfo ? () => setStorage({ ws }) : undefined}
                     onFinish={async () => {
                       setNotice(null);
                       const r = await window.aw.finishLocalSetup(ws.name);
@@ -284,6 +288,7 @@ export function Picker({ state }: { state: AuthState }) {
           }}
         />
       )}
+      {storage && !progress && <StorageModal ws={storage.ws} onClose={() => { setStorage(null); void refresh(); }} onChanged={() => void refresh()} />}
       {upgrade && !progress && (
         <UpgradeModal upgrade={upgrade} onConfirm={() => void confirmUpgrade()} onCancel={() => setUpgrade(null)} />
       )}
@@ -317,6 +322,7 @@ function WorkspaceRow({
   onStop,
   onRemove,
   onUpgrade,
+  onStorage,
   removeDisabled,
   cloud,
 }: {
@@ -325,6 +331,7 @@ function WorkspaceRow({
   onStop?: () => void;
   onRemove?: () => void;
   onUpgrade?: () => void;
+  onStorage?: () => void;
   removeDisabled?: boolean;
   cloud?: boolean;
 }) {
@@ -352,6 +359,12 @@ function WorkspaceRow({
       Stop
     </button>
   );
+  // Per workspace, never while it is mid-start. A move stops only this workspace.
+  const storageBtn = onStorage && ws.status !== "starting" && (
+    <button className="link" data-testid={`storage-${ws.name}`} aria-label={`Move storage for ${label0}`} disabled={removeDisabled} onClick={onStorage}>
+      Storage
+    </button>
+  );
   const open = (
     <button className="secondary" onClick={() => window.aw.pickWorkspace(ws.name)}>
       {ws.display_name ?? ws.name}
@@ -366,6 +379,7 @@ function WorkspaceRow({
         <span className="dim">Runs on {thisDevice()}</span>
         {stop}
         {upgrade}
+        {storageBtn}
         {remove}
       </div>
     );
@@ -387,6 +401,7 @@ function WorkspaceRow({
           Retry
         </button>
         {upgrade}
+        {storageBtn}
         {remove}
       </div>
     );
@@ -399,6 +414,7 @@ function WorkspaceRow({
         Start
       </button>
       {upgrade}
+      {storageBtn}
       {remove}
     </div>
   );
@@ -568,6 +584,10 @@ function CreateWizard({
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // First-run storage choice: null = this Mac (default). `storageOk` is false while a chosen drive fails its checks.
+  const [storageRoot, setStorageRoot] = useState<string | null>(null);
+  const [storageOk, setStorageOk] = useState(true);
+  const [showStorage, setShowStorage] = useState(false);
   // Silent preflight: no step, no list. Only a failure is ever shown, in plain words.
   const live = useRef(true);
   const check = useCallback(() => {
@@ -592,7 +612,7 @@ function CreateWizard({
     setError(null);
     const typed = name.trim();
     onCreating(typed);
-    const res: ApiResult<WorkspaceInfo> = await window.aw.createLocalWorkspace(typed);
+    const res: ApiResult<WorkspaceInfo> = await (storageRoot ? window.aw.createLocalWorkspace(typed, storageRoot) : window.aw.createLocalWorkspace(typed));
     setBusy(false);
     if (res.ok && res.data) return onCreated(res.data, typed);
     onCreateFailed();
@@ -617,6 +637,18 @@ function CreateWizard({
           onChange={(e) => setName(e.target.value)}
           placeholder="my-workspace"
         />
+        {window.aw.storageVolumes && (
+          showStorage ? (
+            <>
+              <label className="dim">Where to keep the data</label>
+              <StoragePicker slug={null} allowDefault onPick={(root, ok) => { setStorageRoot(root); setStorageOk(ok); }} />
+            </>
+          ) : (
+            <button className="link" data-testid="storage-expand" onClick={() => setShowStorage(true)}>
+              Storage location: this Mac. Change...
+            </button>
+          )
+        )}
         {blocked && (
           <span className="error" role="alert" data-testid="preflight-blocked">
             {blocked}
@@ -635,7 +667,7 @@ function CreateWizard({
           </button>
         )}
         {error && <span className="error">{error}</span>}
-        <button className="primary" disabled={busy || !!blocked || !name.trim()} onClick={() => void create()}>
+        <button className="primary" disabled={busy || !!blocked || !name.trim() || !storageOk} onClick={() => void create()}>
           {busy ? "Creating…" : "Create workspace"}
         </button>
         <button className="link" disabled={busy} onClick={onClose}>

@@ -1,14 +1,20 @@
 // Main-process service for standalone local workspaces (card 41f5bf3b, design v2).
 // Wires LocalRegistry + LocalRuntime + FrontServer together. No aw-remote-host.
 import { app } from "electron";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, rmSync, rmdirSync, statfsSync, writeFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { realpathSync } from "node:fs";
 import { API_BASE } from "./config";
 import { createFrontServer, type DesktopBridge, type FrontServer } from "./frontServer";
 import { fileStore, LocalRegistry, probeLoopbackPortBothFamilies, registryPath, type LocalWorkspace } from "./localRegistry";
 import { ensureWslConfig } from "./wslConfig";
-import { LocalRuntime, PortConflictError, upgradeAvailable, type RuntimeConfig, type StartOptions } from "./localRuntime";
+import { LocalRuntime, PortConflictError, upgradeAvailable, workspacePaths, type RuntimeConfig, type StartOptions } from "./localRuntime";
+import {
+  STORAGE_DIR, assertStorageReady, checkTarget, isAllowedFs, deletePreviousCopies, moveWorkspaceStorage, parseDiskutilFsType, prepareFreshStorage,
+  type MovePhase, type StoragePaths, type TargetProbes, type TargetResult, type WorkspaceStorage,
+} from "./storage";
 import { platformFor, type EnginePlatform } from "./enginePlatform";
 import type { BootstrapStepId, WorkspaceInfo } from "../shared/types";
 import { LOCAL_PLACEMENT } from "../shared/workspaces";
@@ -83,6 +89,40 @@ export function runtimeConfig(_userData: string, home = homedir(), engine = engi
 export function uiStaticDir(): string {
   return process.env["AW_DESKTOP_UI_DIR"] || join(process.resourcesPath ?? "", "ui");
 }
+
+/** Real host probes for the storage checks: `diskutil` names the filesystem, statfs the free space. */
+export const hostProbes: TargetProbes = {
+  fsType: (path) =>
+    new Promise((resolve) => {
+      execFile("/usr/sbin/diskutil", ["info", "-plist", path], { timeout: 15_000 }, (err, stdout) => resolve(err ? null : parseDiskutilFsType(String(stdout))));
+    }),
+  freeBytes: (path) => {
+    try {
+      const s = statfsSync(path);
+      return Number(s.bavail) * Number(s.bsize);
+    } catch {
+      return null;
+    }
+  },
+};
+
+/** Remove a workspace's folders on its drive (the awd + data pair, the marker, and the aw-desktop folder when it is now empty). */
+function removeStorageFolders(storage: WorkspaceStorage, id: string): void {
+  const base = dirname(storage.awd);
+  if (basename(base) === id && basename(dirname(base)) === STORAGE_DIR) {
+    rmSync(base, { recursive: true, force: true });
+    try {
+      rmdirSync(dirname(base));
+    } catch {
+      // other workspaces still keep data there
+    }
+    return;
+  }
+  rmSync(storage.awd, { recursive: true, force: true });
+  rmSync(storage.data, { recursive: true, force: true });
+}
+
+const realpathOf = (p: string): string => realpathSync(p);
 
 export class LocalWorkspaces {
   readonly registry: LocalRegistry;
@@ -263,6 +303,8 @@ export class LocalWorkspaces {
     const avoid = new Set<number>();
     for (let attempt = 0; ; attempt++) {
       const { workspace } = await this.reconcile(id, avoid);
+      // Before anything is created: a missing drive must never become an empty install on this Mac.
+      assertStorageReady(id, workspace.storage, this.storagePaths(id));
       try {
         await this.runtime.start(workspace, opts);
         return workspace;
@@ -338,8 +380,155 @@ export class LocalWorkspaces {
     this.fronts.delete(id);
     this.running.delete(id);
     this.supervisor.unwatch(id);
+    const ws = this.registry.get(id);
     await this.runtime.destroy(id);
+    // The default paths were links: remove what they pointed at too, and any copy a move kept.
+    if (ws?.storage) removeStorageFolders(ws.storage, id);
+    if (ws?.previousStorage) {
+      try {
+        deletePreviousCopies(ws.previousStorage, id, this.storagePaths(id), undefined);
+      } catch {
+        // an entry that is not ours is left alone
+      }
+    }
     this.registry.remove(id);
+  }
+
+  // ---- storage location (card 4405bf3b) ----
+
+  storagePaths(id: string): StoragePaths {
+    const p = workspacePaths(this.runtime.config, id);
+    return { defaultAwd: join(this.runtime.config.homesRoot, id), defaultData: p.data };
+  }
+
+  /** Every workspace's real data folders: a destination may never sit inside one. */
+  private protectedDirs(): string[] {
+    const out: string[] = [this.runtime.config.homesRoot, this.runtime.config.dataRoot];
+    for (const w of this.registry.list()) if (w.storage) out.push(w.storage.awd, w.storage.data);
+    return out;
+  }
+
+  private storageSupported(): boolean {
+    return platformFor().id === "darwin";
+  }
+
+  /** What the Storage dialog shows for one workspace. */
+  storageInfo(id: string): { supported: boolean; location: "default" | "external"; root: string | null; available: boolean; reason: string | null; previous: { paths: string[]; at: string } | null; defaultFreeBytes: number | null } {
+    const ws = this.registry.get(id);
+    if (!ws) throw new Error(`unknown local workspace ${id}`);
+    let available = true;
+    let reason: string | null = null;
+    try {
+      assertStorageReady(id, ws.storage, this.storagePaths(id));
+    } catch (err) {
+      available = false;
+      reason = err instanceof Error ? err.message : String(err);
+    }
+    return {
+      supported: this.storageSupported(),
+      location: ws.storage ? "external" : "default",
+      root: ws.storage?.root ?? null,
+      available,
+      reason,
+      previous: ws.previousStorage ?? null,
+      defaultFreeBytes: hostProbes.freeBytes(homedir()),
+    };
+  }
+
+  /** Dry-run of the destination checks (what the picker shows before the owner confirms). */
+  async checkStorageTarget(id: string | null, root: string): Promise<TargetResult> {
+    const ws = id ? this.registry.get(id) : undefined;
+    if (id && !ws) throw new Error(`unknown local workspace ${id}`);
+    const sources: string[] = [];
+    if (id) {
+      const paths = this.storagePaths(id);
+      try {
+        sources.push(...[paths.defaultAwd, paths.defaultData].map((p) => realpathOf(p)));
+      } catch {
+        // unavailable source: the move itself reports it
+      }
+    }
+    return checkTarget({ root, id: id ?? "new", platform: process.platform, sources, protectedDirs: this.protectedDirs(), currentRoot: ws?.storage?.root ?? null }, hostProbes);
+  }
+
+  /** Mounted volumes under /Volumes with free space and whether they can hold a workspace. */
+  async storageVolumes(): Promise<Array<{ name: string; path: string; freeBytes: number | null; fsType: string | null; allowed: boolean }>> {
+    if (!this.storageSupported()) return [];
+    let names: string[] = [];
+    try {
+      names = readdirSync("/Volumes");
+    } catch {
+      return [];
+    }
+    const out = [];
+    for (const name of names) {
+      const path = join("/Volumes", name);
+      const fsType = await hostProbes.fsType(path);
+      out.push({ name, path, freeBytes: hostProbes.freeBytes(path), fsType, allowed: isAllowedFs(fsType) });
+    }
+    return out;
+  }
+
+  /** Set up an empty workspace on `root` before its first start (first-run picker). */
+  async prepareStorage(id: string, root: string): Promise<void> {
+    const ws = this.registry.get(id);
+    if (!ws) throw new Error(`unknown local workspace ${id}`);
+    const storage = await prepareFreshStorage(root, id, this.storagePaths(id), process.platform, this.protectedDirs(), hostProbes);
+    this.registry.setStorage(id, storage);
+  }
+
+  /** Move ONE workspace's data to `root` (null = back to the default disk). Caller holds the setup slot. Other workspaces are untouched. */
+  async moveStorage(id: string, root: string | null, authPublicKey: string, onProgress: (p: { phase: MovePhase; doneBytes?: number; totalBytes?: number }) => void): Promise<WorkspaceStorage | undefined> {
+    await this.cleanupSettled();
+    const ws = this.registry.get(id);
+    if (!ws) throw new Error(`unknown local workspace ${id}`);
+    if (this.shuttingDown) throw new Error("app is quitting");
+    const wasRunning = this.running.has(id);
+    const watched = this.supervisor.watching(id);
+    this.supervisor.unwatch(id);
+    const p = (async () => {
+      const r = await moveWorkspaceStorage(root, {
+        id,
+        platform: process.platform,
+        paths: this.storagePaths(id),
+        storage: ws.storage,
+        previous: ws.previousStorage,
+        protectedDirs: this.protectedDirs(),
+        probes: hostProbes,
+        wasRunning,
+        stop: async () => {
+          // Stop only this workspace's engine, even when it is not in `running` (its VM may still be up).
+          await this.runtime.stop(id);
+          await this.fronts.get(id)?.close();
+          this.fronts.delete(id);
+          this.running.delete(id);
+        },
+        start: async () => {
+          await this.start(id, authPublicKey, () => undefined);
+        },
+        persist: (storage, previous) => this.registry.setStorage(id, storage, previous),
+        onProgress,
+      });
+      return r.storage;
+    })();
+    this.recovering = p;
+    try {
+      return await p;
+    } catch (err) {
+      if (watched && this.running.has(id)) this.supervisor.watch(id);
+      throw err;
+    } finally {
+      if (this.recovering === p) this.recovering = null;
+    }
+  }
+
+  /** Explicit delete of the copies a move left behind. */
+  deletePreviousStorage(id: string): number {
+    const ws = this.registry.get(id);
+    if (!ws?.previousStorage) return 0;
+    const n = deletePreviousCopies(ws.previousStorage, id, this.storagePaths(id), ws.storage);
+    this.registry.clearPreviousStorage(id);
+    return n;
   }
 
   /** Registers `work` as the in-flight runtime operation so quit (stopAll) waits for all of it. */

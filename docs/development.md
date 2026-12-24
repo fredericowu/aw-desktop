@@ -131,3 +131,37 @@ unsigned: macOS shows a Gatekeeper "unidentified developer" warning
 (right-click → Open bypasses it), Windows shows a SmartScreen warning
 ("More info" → "Run anyway" bypasses it). Both are expected and should be
 called out plainly in the Release notes, not hidden.
+
+
+## Storage location (per workspace)
+
+Each local workspace keeps its podman HOME (which holds the machine disk) at
+`~/.awd/<id>` and its data at `~/aw-workspaces/<id>`. Those two paths are baked
+into podman's machine config and the VM's virtiofs mount, so a move never
+changes them. Instead they become symlinks:
+
+```
+~/.awd/<id>          ->  <root>/aw-desktop/<id>/awd
+~/aw-workspaces/<id> ->  <root>/aw-desktop/<id>/data
+```
+
+`src/main/storage.ts` does the work; the Picker's per-workspace **Storage**
+button and the first-run "Storage location" choice drive it.
+
+- A move stops only that workspace, copies sparsely (the VM disk stays sparse),
+  verifies byte for byte, renames the old folders to `<path>.old-<stamp>`, points
+  the links, and restarts. A failure at any step puts everything back.
+- The old copy is kept and listed until the owner deletes it (Storage, "Delete the
+  old copy"). Only folders AW Desktop made can be deleted.
+- `<root>/aw-desktop/<id>/.aw-desktop-storage.json` holds a per-workspace token
+  that is also in the registry. `assertStorageReady` runs before every start: a
+  missing drive, an empty folder at the same path or a wrong token refuses with
+  the `storage_unavailable` copy, and nothing is created on the internal disk.
+- Destinations must be APFS or Mac OS Extended (`diskutil info -plist`); exFAT,
+  FAT, NTFS and network volumes are refused. A write probe surfaces the macOS
+  removable-volume permission prompt. `.metadata_never_index` keeps Spotlight out.
+- macOS only. Windows keeps data inside its WSL distro and does not offer the move.
+
+Tests use throwaway directories only (`test/storage.test.ts`,
+`test/localWorkspacesStorage.test.ts`); never point them at `~/.awd` or
+`~/aw-workspaces`.

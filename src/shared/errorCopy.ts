@@ -5,7 +5,7 @@
  */
 import type { EnginePreflightAction, EnginePreflightCode, PreflightCode } from "./preflight";
 
-export type FailureCode = PreflightCode | "download_failed" | "start_failed" | "engine_unresponsive";
+export type FailureCode = PreflightCode | "download_failed" | "start_failed" | "engine_unresponsive" | "storage_unavailable";
 
 /** Whose hardware the copy talks about. Mac copy is unchanged; Windows says "PC". */
 export type Host = "mac" | "pc";
@@ -23,6 +23,7 @@ export const FAILURE_COPY: Record<Exclude<FailureCode, "low_disk">, string> = {
   ssh_missing: "The Windows OpenSSH Client is not installed. Add it under Settings, Apps, Optional features, then try again.",
   wsl_unresponsive: "Windows Subsystem for Linux (WSL) is not responding. Restart your PC, then try again.",
   engine_unresponsive: "The workspace did not respond in time. If this keeps happening, restart your PC and try again.",
+  storage_unavailable: "The drive that holds this workspace's data is not connected. Connect it and try again. Nothing was created on this computer.",
   download_failed: "Couldn't download the workspace. Check your connection and try again.",
   start_failed: "The workspace couldn't start. Retry, or copy details for support.",
 };

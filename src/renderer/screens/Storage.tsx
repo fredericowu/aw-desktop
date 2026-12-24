@@ -1,0 +1,202 @@
+import { useEffect, useState } from "react";
+import type { StorageCheck, StorageInfo, StorageProgress, StorageVolume, WorkspaceInfo } from "../../shared/types";
+
+const gb = (b: number | null): string => (b === null ? "unknown" : `${Math.max(0, Math.floor(b / 1024 ** 3))} GB free`);
+
+export const PHASE_COPY: Record<StorageProgress["phase"], string> = {
+  checking: "Checking the new location",
+  stopping: "Stopping the workspace",
+  copying: "Copying data",
+  verifying: "Checking the copy",
+  switching: "Switching to the new location",
+  starting: "Starting the workspace again",
+};
+
+export function progressText(p: StorageProgress): string {
+  const base = PHASE_COPY[p.phase];
+  if (p.totalBytes && p.doneBytes !== undefined && (p.phase === "copying" || p.phase === "verifying")) {
+    return `${base}: ${Math.min(100, Math.floor((p.doneBytes / p.totalBytes) * 100))}%`;
+  }
+  return base;
+}
+
+/** Choose a destination: this Mac (optional) or a mounted drive or any folder. Runs the dry-run checks before it reports a pick. */
+export function StoragePicker({
+  slug,
+  allowDefault,
+  onPick,
+}: {
+  /** Workspace being moved, or null while creating one. */
+  slug: string | null;
+  /** Offer "This Mac" (moving back). First-run already starts there. */
+  allowDefault: boolean;
+  /** `root` null = this Mac. `ok` false = the destination cannot be used (message shown). */
+  onPick: (root: string | null, ok: boolean) => void;
+}) {
+  const [volumes, setVolumes] = useState<StorageVolume[]>([]);
+  const [selected, setSelected] = useState<string | null | undefined>(undefined);
+  const [check, setCheck] = useState<StorageCheck | null>(null);
+  const [checking, setChecking] = useState(false);
+
+  useEffect(() => {
+    void window.aw.storageVolumes?.().then((v) => setVolumes(v ?? []));
+  }, []);
+
+  async function choose(root: string | null) {
+    setSelected(root);
+    setCheck(null);
+    if (root === null) return onPick(null, true);
+    setChecking(true);
+    onPick(root, false);
+    const r = (await window.aw.storageCheck?.(slug, root)) ?? { ok: false as const, code: "unsupported", message: "Choosing a location is not available in this version." };
+    setChecking(false);
+    setCheck(r);
+    onPick(root, r.ok);
+  }
+
+  return (
+    <div className="storage-picker" data-testid="storage-picker">
+      {allowDefault && (
+        <button className={selected === null ? "primary" : "secondary"} data-testid="storage-default" onClick={() => void choose(null)}>
+          This Mac (default location)
+        </button>
+      )}
+      {volumes.map((v) => (
+        <button
+          key={v.path}
+          className={selected === v.path ? "primary" : "secondary"}
+          data-testid={`storage-volume-${v.name}`}
+          disabled={!v.allowed}
+          title={v.allowed ? undefined : "This drive needs APFS or Mac OS Extended format."}
+          onClick={() => void choose(v.path)}
+        >
+          {v.name} <span className="dim">· {gb(v.freeBytes)}{v.allowed ? "" : " · can't be used (format)"}</span>
+        </button>
+      ))}
+      <button
+        className="secondary"
+        data-testid="storage-browse"
+        onClick={async () => {
+          const p = await window.aw.storageChooseFolder?.();
+          if (p) void choose(p);
+        }}
+      >
+        Choose another folder...
+      </button>
+      {typeof selected === "string" && <span className="dim" data-testid="storage-selected">{selected}</span>}
+      {checking && <span className="dim">Checking...</span>}
+      {check && !check.ok && (
+        <span className="error" role="alert" data-testid="storage-check-error">
+          {check.message}
+        </span>
+      )}
+      {check && check.ok && (
+        <span className="dim" data-testid="storage-check-ok">
+          This location can hold the workspace ({gb(check.freeBytes)}).
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** Settings-style "Move storage" for one workspace. The move stops only this workspace; the old copy is kept until deleted here. */
+export function StorageModal({ ws, onClose, onChanged }: { ws: WorkspaceInfo; onClose: () => void; onChanged: () => void }) {
+  const name = ws.display_name ?? ws.name;
+  const [info, setInfo] = useState<StorageInfo | null | undefined>(undefined);
+  const [pick, setPick] = useState<{ root: string | null; ok: boolean } | null>(null);
+  const [progress, setProgress] = useState<StorageProgress | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const reload = () => void window.aw.storageInfo?.(ws.name).then(setInfo);
+  useEffect(reload, [ws.name]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => window.aw.onStorageProgress?.((p) => p.slug === ws.name && setProgress(p)), [ws.name]);
+
+  async function move() {
+    if (!pick || !pick.ok || busy) return;
+    setBusy(true);
+    setError(null);
+    setDone(null);
+    const r = await window.aw.storageMove!(ws.name, pick.root);
+    setBusy(false);
+    setProgress(null);
+    if (r.ok) {
+      setDone(r.data?.location === "external" ? "Done. The workspace now keeps its data on the new drive. The old copy is still on this Mac until you delete it." : "Done. The workspace keeps its data on this Mac again. The old copy is still on the drive until you delete it.");
+      setPick(null);
+      onChanged();
+    } else {
+      setError(r.error ?? "The move failed. Nothing was changed.");
+    }
+    reload();
+  }
+
+  async function deleteOld() {
+    setBusy(true);
+    const r = await window.aw.storageDeletePrevious!(ws.name);
+    setBusy(false);
+    setConfirmDelete(false);
+    if (!r.ok) setError(r.error ?? "Could not delete the old copy.");
+    reload();
+  }
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" data-testid="storage-modal">
+      <div className="card modal">
+        <strong>Move storage for “{name}”</strong>
+        {info === undefined && <span className="dim">Loading...</span>}
+        {info === null && <span className="error">Storage settings are not available for this workspace.</span>}
+        {info && !info.supported && <span className="dim" data-testid="storage-unsupported">Moving a workspace to another drive is only available on a Mac for now.</span>}
+        {info && info.supported && (
+          <>
+            <span className="dim" data-testid="storage-current">
+              Now stored: {info.location === "external" ? info.root : `on this Mac (${gb(info.defaultFreeBytes)})`}
+            </span>
+            {!info.available && (
+              <span className="error" role="alert" data-testid="storage-unavailable">
+                The drive that holds this workspace is not connected, so it cannot start. Connect it, or restore it from your backup.
+              </span>
+            )}
+            {info.available && !busy && (
+              <>
+                <span className="dim">
+                  Pick where “{name}” should keep its database, files and virtual disk. Only this workspace stops while it is copied; the others keep running. The old copy stays until you delete it.
+                </span>
+                <StoragePicker slug={ws.name} allowDefault={info.location === "external"} onPick={(root, ok) => setPick({ root, ok })} />
+              </>
+            )}
+            {busy && progress && <span className="dim" data-testid="storage-progress">{progressText(progress)}</span>}
+            {busy && !progress && <span className="dim">Working...</span>}
+            {error && <span className="error" role="alert" data-testid="storage-error">{error}</span>}
+            {done && <span className="dim" data-testid="storage-done">{done}</span>}
+            {info.available && (
+              <button className="primary" data-testid="storage-move" disabled={busy || !pick?.ok} onClick={() => void move()}>
+                {busy ? "Moving..." : pick?.root === null ? "Move back to this Mac" : "Move workspace"}
+              </button>
+            )}
+            {info.previous && !confirmDelete && (
+              <button className="link" data-testid="storage-delete-old" disabled={busy} onClick={() => setConfirmDelete(true)}>
+                Delete the old copy
+              </button>
+            )}
+            {info.previous && confirmDelete && (
+              <>
+                <span className="dim" data-testid="storage-delete-confirm-text">
+                  This permanently deletes the previous copy of “{name}”'s data ({info.previous.paths.length} folders). The workspace keeps running from its current location. This cannot be undone.
+                </span>
+                <button className="primary" data-testid="storage-delete-confirm" disabled={busy} onClick={() => void deleteOld()}>
+                  Delete the old copy
+                </button>
+                <button className="link" onClick={() => setConfirmDelete(false)}>Keep it</button>
+              </>
+            )}
+          </>
+        )}
+        <button className="link" data-testid="storage-close" disabled={busy} onClick={onClose}>
+          Close
+        </button>
+      </div>
+    </div>
+  );
+}
