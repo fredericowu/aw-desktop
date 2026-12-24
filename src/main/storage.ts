@@ -164,16 +164,6 @@ const within = (child: string, parent: string): boolean => {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 };
 
-/** Allocated bytes of a tree (symlinks not followed). Sparse files count what they occupy, which is what a sparse copy writes. */
-export function treeAllocatedBytes(dir: string): number {
-  let total = 0;
-  const st = lstatSync(dir);
-  if (st.isSymbolicLink()) return 0;
-  if (!st.isDirectory()) return (st.blocks ?? Math.ceil(st.size / 512)) * 512;
-  for (const name of readdirSync(dir)) total += treeAllocatedBytes(join(dir, name));
-  return total;
-}
-
 export interface CheckTargetInput {
   root: string;
   id: string;
@@ -216,7 +206,9 @@ export async function checkTarget(i: CheckTargetInput, probes: TargetProbes): Pr
   if (existsSync(lay.base) && readdirSync(lay.base).length > 0) {
     return bad("dest_exists", "That folder already holds a copy for this workspace. Pick another folder, or delete the old copy first.");
   }
-  const needed = i.sources.reduce((n, s) => n + treeAllocatedBytes(s), 0);
+  // Logical bytes, not allocated: the copy is written sparse, but not every filesystem keeps the holes (the macOS release runner did not),
+  // and running out of space half way through an 80 GiB disk image is the failure this check exists to prevent.
+  const needed = i.sources.reduce((n, s) => n + treeLogicalBytes(s), 0);
   const free = probes.freeBytes(real);
   if (free !== null && free < needed + DEST_RESERVE_BYTES) {
     const gb = (b: number) => Math.ceil(b / 1024 ** 3);
@@ -240,6 +232,7 @@ export async function copyFileSparse(src: string, dst: string, onBytes: (n: numb
     const dh = await fsp.open(dst, "w", st.mode & 0o7777);
     try {
       const buf = Buffer.allocUnsafe(CHUNK);
+      await dh.truncate(st.size); // extend first, then write only the data blocks (best chance of keeping the holes)
       let pos = 0;
       while (pos < st.size) {
         const { bytesRead: n } = await sh.read(buf, 0, Math.min(CHUNK, st.size - pos), pos);
@@ -396,7 +389,7 @@ export async function moveWorkspaceStorage(root: string | null, d: MoveDeps): Pr
     destData = `${defaultData}.moving`;
     if (existsSync(destAwd) || existsSync(destData)) throw new MoveError("dest_exists", "A previous move left a partial copy on the default disk. Remove it and try again.", !d.wasRunning);
     const free = d.probes.freeBytes(dirname(defaultAwd));
-    const need = treeAllocatedBytes(srcAwd) + treeAllocatedBytes(srcData);
+    const need = treeLogicalBytes(srcAwd) + treeLogicalBytes(srcData);
     if (free !== null && free < need + DEST_RESERVE_BYTES) throw new MoveError("not_enough_space", "Not enough free space on this Mac to move the workspace back.", !d.wasRunning);
   } else {
     const t = await checkTarget({ root, id: d.id, platform: d.platform, sources: [srcAwd, srcData], protectedDirs: d.protectedDirs, currentRoot: d.storage?.root ?? null }, d.probes);
