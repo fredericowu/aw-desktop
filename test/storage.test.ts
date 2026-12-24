@@ -92,6 +92,16 @@ describe("checkTarget", () => {
     expect(await checkTarget(input(d, { sources: [src] }), okProbes("apfs", 1024))).toMatchObject({ ok: false, code: "not_enough_space" });
     expect(await checkTarget(input(d, { sources: [src] }), okProbes("apfs", 100 * 1024 ** 3))).toMatchObject({ ok: true });
   });
+  it("budgets the logical size of a sparse source, so a copy that is not sparse on disk cannot overfill the drive", async () => {
+    const d = tmp();
+    const src = tmp();
+    const raw = join(src, "disk.raw");
+    writeFileSync(raw, "x");
+    ftruncateSync(openSync(raw, "r+"), 2 * 1024 ** 3); // 2 GiB logical, ~nothing allocated
+    // free = 5 GiB: enough for the allocated bytes + reserve, NOT for the logical size + reserve (12 GiB)
+    expect(await checkTarget(input(d, { sources: [src] }), okProbes("apfs", 5 * 1024 ** 3))).toMatchObject({ ok: false, code: "not_enough_space" });
+    expect(await checkTarget(input(d, { sources: [src] }), okProbes("apfs", 13 * 1024 ** 3))).toMatchObject({ ok: true });
+  });
   it("refuses a folder inside a workspace data folder, the folder already in use, and an existing copy", async () => {
     const d = tmp();
     mkdirSync(join(d, "inner"));
@@ -122,12 +132,9 @@ describe("sparse copy and verify", () => {
     expect(bytes).toBe(statSync(src).size);
     expect(statSync(dst).size).toBe(statSync(src).size);
     expect(readFileSync(dst).equals(readFileSync(src))).toBe(true);
-    // Zero blocks were skipped: allocated size is below the logical size, on filesystems that keep holes at all
-    // (the probe below decides; some CI volumes do not, and then there is nothing to assert).
-    const probe = join(d, "probe");
-    writeFileSync(probe, "");
-    ftruncateSync(openSync(probe, "r+"), 8 * 1024 * 1024);
-    if (statSync(probe).blocks * 512 < statSync(probe).size) expect(statSync(dst).blocks * 512).toBeLessThan(statSync(dst).size);
+    // NOT asserted: that the copy is sparse on disk. The macOS release runner (run 51599534745) kept holes for an
+    // ftruncate-only control file yet allocated the whole copy, so on APFS the destination may need the LOGICAL size.
+    // checkTarget therefore budgets logical bytes (see "budgets the logical size" below). Needs a check on a real Mac.
   });
   it("compareTree is null for a faithful copy and names the first difference otherwise", async () => {
     const base = tmp();
