@@ -110,7 +110,7 @@ describe("checkTarget", () => {
 });
 
 describe("sparse copy and verify", () => {
-  it("keeps content and logical size, and writes (far) fewer blocks than the logical size", () => {
+  it("keeps content and logical size, and writes (far) fewer blocks than the logical size", async () => {
     const d = tmp();
     const src = join(d, "a.raw");
     const fd = openSync(src, "w");
@@ -118,29 +118,29 @@ describe("sparse copy and verify", () => {
     writeFileSync(src, Buffer.concat([Buffer.from("START"), Buffer.alloc(256 * 1024 * 1024 - 10), Buffer.from("END!!")]).subarray(0, 8 * 1024 * 1024));
     const dst = join(d, "b.raw");
     let bytes = 0;
-    copyFileSparse(src, dst, (n) => (bytes += n));
+    await copyFileSparse(src, dst, (n) => (bytes += n));
     expect(bytes).toBe(statSync(src).size);
     expect(statSync(dst).size).toBe(statSync(src).size);
     expect(readFileSync(dst).equals(readFileSync(src))).toBe(true);
     // Zero blocks were skipped: allocated size is a small fraction of the logical size (filesystem permitting holes).
     expect(statSync(dst).blocks * 512).toBeLessThan(statSync(dst).size);
   });
-  it("compareTree is null for a faithful copy and names the first difference otherwise", () => {
+  it("compareTree is null for a faithful copy and names the first difference otherwise", async () => {
     const base = tmp();
     const paths = seed(base);
     const dst = join(base, "copy");
-    copyTree(paths.defaultData, dst);
-    expect(compareTree(paths.defaultData, dst)).toBeNull();
+    await copyTree(paths.defaultData, dst);
+    expect(await compareTree(paths.defaultData, dst)).toBeNull();
     writeFileSync(join(dst, "postgres", "PG_VERSION"), "17\n");
-    expect(compareTree(paths.defaultData, dst)).toMatch(/content differs/);
+    expect(await compareTree(paths.defaultData, dst)).toMatch(/content differs/);
     rmSync(join(dst, "redis"), { recursive: true });
-    expect(compareTree(paths.defaultData, dst)).toMatch(/entries differ/);
+    expect(await compareTree(paths.defaultData, dst)).toMatch(/entries differ/);
   });
-  it("copyTree preserves modes and symlinks", () => {
+  it("copyTree preserves modes and symlinks", async () => {
     const base = tmp();
     const paths = seed(base);
     const dst = join(base, "copy");
-    copyTree(paths.defaultData, dst);
+    await copyTree(paths.defaultData, dst);
     expect(statSync(join(dst, "postgres-password")).mode & 0o777).toBe(0o600);
     expect(readlinkSync(join(dst, "postgres", "link"))).toBe("PG_VERSION");
   });
@@ -304,6 +304,32 @@ describe("start guard", () => {
     // a marker with another token is not accepted either
     writeFileSync(storageLayout(drive, ID).marker, JSON.stringify({ v: 1, id: ID, token: "other" }));
     expect(() => assertStorageReady(ID, r.storage, paths)).toThrow(StorageUnavailableError);
+  });
+
+  it("does not block the event loop during a copy (timers keep firing while a multi-chunk file is copied)", async () => {
+    const d = tmp();
+    const src = join(d, "big.bin");
+    writeFileSync(src, Buffer.alloc(64 * 1024 * 1024, 7)); // 16 chunks of non-zero data
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 1);
+    const seen: number[] = [];
+    await copyFileSparse(src, join(d, "big.copy"), () => seen.push(ticks));
+    clearInterval(timer);
+    // timers fired BETWEEN chunks, i.e. while the copy was in progress, not only before or after it
+    expect(seen.length).toBeGreaterThan(8);
+    expect(seen[seen.length - 1]!).toBeGreaterThan(seen[0]!);
+    expect(readFileSync(join(d, "big.copy")).equals(readFileSync(src))).toBe(true);
+  });
+
+  it("a failed first-run setup leaves nothing on the drive or on this Mac", async () => {
+    const base = tmp();
+    const drive = tmp();
+    const paths: StoragePaths = { defaultAwd: join(base, ".awd", ID), defaultData: join(base, "aw-workspaces", ID) };
+    mkdirSync(paths.defaultData, { recursive: true }); // already exists: the second link cannot be made
+    await expect(prepareFreshStorage(drive, ID, paths, "darwin", [], okProbes())).rejects.toMatchObject({ code: "dest_exists" });
+    expect(existsSync(join(drive, "aw-desktop"))).toBe(false);
+    expect(existsSync(paths.defaultAwd)).toBe(false);
+    expect(lstatSync(paths.defaultData).isDirectory()).toBe(true);
   });
 
   it("refuses a default path that is a dangling link when no storage is registered", () => {

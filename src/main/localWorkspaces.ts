@@ -2,10 +2,9 @@
 // Wires LocalRegistry + LocalRuntime + FrontServer together. No aw-remote-host.
 import { app } from "electron";
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, rmSync, rmdirSync, statfsSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, statfsSync, writeFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { realpathSync } from "node:fs";
 import { API_BASE } from "./config";
 import { createFrontServer, type DesktopBridge, type FrontServer } from "./frontServer";
 import { fileStore, LocalRegistry, probeLoopbackPortBothFamilies, registryPath, type LocalWorkspace } from "./localRegistry";
@@ -121,8 +120,6 @@ function removeStorageFolders(storage: WorkspaceStorage, id: string): void {
   rmSync(storage.awd, { recursive: true, force: true });
   rmSync(storage.data, { recursive: true, force: true });
 }
-
-const realpathOf = (p: string): string => realpathSync(p);
 
 export class LocalWorkspaces {
   readonly registry: LocalRegistry;
@@ -443,7 +440,7 @@ export class LocalWorkspaces {
     if (id) {
       const paths = this.storagePaths(id);
       try {
-        sources.push(...[paths.defaultAwd, paths.defaultData].map((p) => realpathOf(p)));
+        sources.push(...[paths.defaultAwd, paths.defaultData].map((p) => realpathSync(p)));
       } catch {
         // unavailable source: the move itself reports it
       }
@@ -478,7 +475,7 @@ export class LocalWorkspaces {
   }
 
   /** Move ONE workspace's data to `root` (null = back to the default disk). Caller holds the setup slot. Other workspaces are untouched. */
-  async moveStorage(id: string, root: string | null, authPublicKey: string, onProgress: (p: { phase: MovePhase; doneBytes?: number; totalBytes?: number }) => void): Promise<WorkspaceStorage | undefined> {
+  async moveStorage(id: string, root: string | null, authPublicKey: string, onProgress: (p: { phase: MovePhase; doneBytes?: number; totalBytes?: number }) => void, beforeStop: () => void = () => undefined): Promise<WorkspaceStorage | undefined> {
     await this.cleanupSettled();
     const ws = this.registry.get(id);
     if (!ws) throw new Error(`unknown local workspace ${id}`);
@@ -497,6 +494,7 @@ export class LocalWorkspaces {
         probes: hostProbes,
         wasRunning,
         stop: async () => {
+          beforeStop(); // the checks passed: only now close the workspace window
           // Stop only this workspace's engine, even when it is not in `running` (its VM may still be up).
           await this.runtime.stop(id);
           await this.fronts.get(id)?.close();

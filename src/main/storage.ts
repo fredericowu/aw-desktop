@@ -14,9 +14,10 @@
 // missing drive can never turn into a fresh empty install on the internal disk.
 import { randomBytes } from "node:crypto";
 import {
-  closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
-  readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync, ftruncateSync, chmodSync,
+  existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
+  readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
+import { promises as fsp } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const STORAGE_DIR = "aw-desktop";
@@ -230,52 +231,49 @@ const BLOCK = 64 * 1024;
 const CHUNK = 4 * 1024 * 1024;
 const ZERO = Buffer.alloc(BLOCK);
 
-/** Copy one regular file and keep it sparse: all-zero 64 KiB blocks are skipped, and the final size is set with ftruncate. */
-export function copyFileSparse(src: string, dst: string, onBytes: (n: number) => void = () => undefined): void {
-  const sfd = openSync(src, "r");
+/** Copy one regular file and keep it sparse: all-zero 64 KiB blocks are skipped, and the final size is set with ftruncate.
+ * Async on purpose: every read/write awaits, so the Electron main process keeps serving IPC, timers and other workspaces. */
+export async function copyFileSparse(src: string, dst: string, onBytes: (n: number) => void = () => undefined): Promise<void> {
+  const sh = await fsp.open(src, "r");
   try {
-    const st = fstatSync(sfd);
-    const dfd = openSync(dst, "w", st.mode & 0o7777);
+    const st = await sh.stat();
+    const dh = await fsp.open(dst, "w", st.mode & 0o7777);
     try {
       const buf = Buffer.allocUnsafe(CHUNK);
       let pos = 0;
       while (pos < st.size) {
-        const n = readSync(sfd, buf, 0, Math.min(CHUNK, st.size - pos), pos);
+        const { bytesRead: n } = await sh.read(buf, 0, Math.min(CHUNK, st.size - pos), pos);
         if (n === 0) break;
         for (let off = 0; off < n; off += BLOCK) {
           const len = Math.min(BLOCK, n - off);
           const block = buf.subarray(off, off + len);
-          if (!block.equals(len === BLOCK ? ZERO : ZERO.subarray(0, len))) writeSync(dfd, block, 0, len, pos + off);
+          if (!block.equals(len === BLOCK ? ZERO : ZERO.subarray(0, len))) await dh.write(block, 0, len, pos + off);
         }
         pos += n;
         onBytes(n);
       }
-      ftruncateSync(dfd, st.size);
+      await dh.truncate(st.size);
     } finally {
-      closeSync(dfd);
+      await dh.close();
     }
-    utimesSync(dst, st.atime, st.mtime);
+    await fsp.utimes(dst, st.atime, st.mtime);
   } finally {
-    closeSync(sfd);
+    await sh.close();
   }
 }
 
-export interface CopyProgress {
-  copiedBytes: number;
-}
-
 /** Recursive copy preserving modes, mtimes, symlinks (as links) and sparseness. Refuses to overwrite: `dst` must not exist. */
-export function copyTree(src: string, dst: string, onBytes: (n: number) => void = () => undefined): void {
-  const st = lstatSync(src);
+export async function copyTree(src: string, dst: string, onBytes: (n: number) => void = () => undefined): Promise<void> {
+  const st = await fsp.lstat(src);
   if (st.isSymbolicLink()) {
-    symlinkSync(readlinkSync(src), dst);
+    await fsp.symlink(await fsp.readlink(src), dst);
   } else if (st.isDirectory()) {
-    mkdirSync(dst, { mode: st.mode & 0o7777 });
-    for (const name of readdirSync(src)) copyTree(join(src, name), join(dst, name), onBytes);
-    chmodSync(dst, st.mode & 0o7777);
-    utimesSync(dst, st.atime, st.mtime);
+    await fsp.mkdir(dst, { mode: st.mode & 0o7777 });
+    for (const name of await fsp.readdir(src)) await copyTree(join(src, name), join(dst, name), onBytes);
+    await fsp.chmod(dst, st.mode & 0o7777);
+    await fsp.utimes(dst, st.atime, st.mtime);
   } else if (st.isFile()) {
-    copyFileSparse(src, dst, onBytes);
+    await copyFileSparse(src, dst, onBytes);
   } else {
     // Sockets and fifos hold no data; a stopped workspace has none worth keeping.
   }
@@ -290,19 +288,19 @@ export function treeLogicalBytes(dir: string): number {
   return readdirSync(dir).reduce((n, name) => n + treeLogicalBytes(join(dir, name)), 0);
 }
 
-function sameContent(a: string, b: string, onBytes: (n: number) => void): boolean {
-  const fa = openSync(a, "r");
-  const fb = openSync(b, "r");
+async function sameContent(a: string, b: string, onBytes: (n: number) => void): Promise<boolean> {
+  const fa = await fsp.open(a, "r");
+  const fb = await fsp.open(b, "r");
   try {
-    const sa = fstatSync(fa).size;
-    if (sa !== fstatSync(fb).size) return false;
+    const sa = (await fa.stat()).size;
+    if (sa !== (await fb.stat()).size) return false;
     const ba = Buffer.allocUnsafe(CHUNK);
     const bb = Buffer.allocUnsafe(CHUNK);
     let pos = 0;
     while (pos < sa) {
       const want = Math.min(CHUNK, sa - pos);
-      const na = readSync(fa, ba, 0, want, pos);
-      const nb = readSync(fb, bb, 0, want, pos);
+      const { bytesRead: na } = await fa.read(ba, 0, want, pos);
+      const { bytesRead: nb } = await fb.read(bb, 0, want, pos);
       if (na !== nb || !ba.subarray(0, na).equals(bb.subarray(0, nb))) return false;
       if (na === 0) break;
       pos += na;
@@ -310,29 +308,29 @@ function sameContent(a: string, b: string, onBytes: (n: number) => void): boolea
     }
     return true;
   } finally {
-    closeSync(fa);
-    closeSync(fb);
+    await fa.close();
+    await fb.close();
   }
 }
 
 /** First difference between two trees (names, types, link targets, sizes, content), or null when identical. */
-export function compareTree(a: string, b: string, onBytes: (n: number) => void = () => undefined): string | null {
-  const sa = lstatSync(a);
+export async function compareTree(a: string, b: string, onBytes: (n: number) => void = () => undefined): Promise<string | null> {
+  const sa = await fsp.lstat(a);
   let sb;
   try {
-    sb = lstatSync(b);
+    sb = await fsp.lstat(b);
   } catch {
     return `missing: ${b}`;
   }
   if (sa.isSymbolicLink() !== sb.isSymbolicLink() || sa.isDirectory() !== sb.isDirectory() || sa.isFile() !== sb.isFile()) return `type differs: ${a}`;
-  if (sa.isSymbolicLink()) return readlinkSync(a) === readlinkSync(b) ? null : `link differs: ${a}`;
-  if (sa.isFile()) return sameContent(a, b, onBytes) ? null : `content differs: ${a}`;
+  if (sa.isSymbolicLink()) return (await fsp.readlink(a)) === (await fsp.readlink(b)) ? null : `link differs: ${a}`;
+  if (sa.isFile()) return (await sameContent(a, b, onBytes)) ? null : `content differs: ${a}`;
   if (!sa.isDirectory()) return null;
-  const na = readdirSync(a).sort();
-  const nb = readdirSync(b).sort();
+  const na = (await fsp.readdir(a)).sort();
+  const nb = (await fsp.readdir(b)).sort();
   if (na.join("\0") !== nb.join("\0")) return `entries differ: ${a}`;
   for (const name of na) {
-    const d = compareTree(join(a, name), join(b, name), onBytes);
+    const d = await compareTree(join(a, name), join(b, name), onBytes);
     if (d) return d;
   }
   return null;
@@ -451,9 +449,9 @@ export async function moveWorkspaceStorage(root: string | null, d: MoveDeps): Pr
       created.push(lay.base);
     }
     emit("copying", 0, totalBytes);
-    copyTree(srcAwd, destAwd, tick);
+    await copyTree(srcAwd, destAwd, tick);
     if (!lay) created.push(destAwd);
-    copyTree(srcData, destData, tick);
+    await copyTree(srcData, destData, tick);
     if (!lay) created.push(destData);
     let vdone = 0;
     const vtick = (n: number) => {
@@ -461,7 +459,7 @@ export async function moveWorkspaceStorage(root: string | null, d: MoveDeps): Pr
       emit("verifying", vdone, totalBytes);
     };
     emit("verifying", 0, totalBytes);
-    const diff = compareTree(srcAwd, destAwd, vtick) ?? compareTree(srcData, destData, vtick);
+    const diff = (await compareTree(srcAwd, destAwd, vtick)) ?? (await compareTree(srcData, destData, vtick));
     if (diff) throw new Error(`the copy did not match the original (${diff})`);
   } catch (err) {
     cleanupPartial();
@@ -546,22 +544,38 @@ export async function prepareFreshStorage(root: string, id: string, paths: Stora
   if (!t.ok) throw new MoveError(t.code, t.message, true);
   const real = realpathSync(root);
   const lay = storageLayout(real, id);
-  mkdirSync(lay.awd, { recursive: true });
-  mkdirSync(lay.data, { recursive: true });
-  const token = randomBytes(16).toString("hex");
-  writeFileSync(lay.marker, JSON.stringify({ v: 1, id, token } satisfies MarkerFile));
+  const madeLinks: string[] = [];
   try {
-    writeFileSync(join(dirname(lay.base), ".metadata_never_index"), "");
-    writeFileSync(join(lay.base, ".metadata_never_index"), "");
-  } catch {
-    // not fatal
+    mkdirSync(lay.awd, { recursive: true });
+    mkdirSync(lay.data, { recursive: true });
+    const token = randomBytes(16).toString("hex");
+    writeFileSync(lay.marker, JSON.stringify({ v: 1, id, token } satisfies MarkerFile));
+    try {
+      writeFileSync(join(dirname(lay.base), ".metadata_never_index"), "");
+      writeFileSync(join(lay.base, ".metadata_never_index"), "");
+    } catch {
+      // not fatal
+    }
+    for (const [def, real2] of [[paths.defaultAwd, lay.awd], [paths.defaultData, lay.data]] as const) {
+      mkdirSync(dirname(def), { recursive: true });
+      if (existsSync(def) || isLink(def)) throw new MoveError("dest_exists", `${basename(def)} already exists on this Mac.`, true);
+      symlinkSync(real2, def);
+      madeLinks.push(def);
+    }
+    return { root: real, token, awd: lay.awd, data: lay.data, movedAt: now().toISOString() };
+  } catch (err) {
+    // Undo what this call made so a refused create leaves nothing on the drive or on this Mac.
+    for (const l of madeLinks) rmSync(l, { force: true });
+    rmSync(lay.base, { recursive: true, force: true });
+    try {
+      const top = dirname(lay.base);
+      if (readdirSync(top).every((n) => n === ".metadata_never_index")) rmSync(top, { recursive: true, force: true });
+    } catch {
+      // other workspaces keep data there
+    }
+    if (err instanceof MoveError) throw err;
+    throw new MoveError("storage_failed", `Could not set up that location: ${(err as NodeJS.ErrnoException).code ?? "unknown error"}.`, true);
   }
-  for (const [def, real2] of [[paths.defaultAwd, lay.awd], [paths.defaultData, lay.data]] as const) {
-    mkdirSync(dirname(def), { recursive: true });
-    if (existsSync(def) || isLink(def)) throw new MoveError("dest_exists", `${basename(def)} already exists on this Mac.`, true);
-    symlinkSync(real2, def);
-  }
-  return { root: real, token, awd: lay.awd, data: lay.data, movedAt: now().toISOString() };
 }
 
 // ---------------------------------------------------------------- deleting the old copy

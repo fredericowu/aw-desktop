@@ -892,14 +892,16 @@ function registerIpcHandlers(): void {
     return scopedExclusive<ApiResult<{ location: "default" | "external" }>>(setupSlot, sessionScope, { ok: false, error: BUSY_MESSAGE }, async () => {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
-      if (shellLocalPort === ws.uiPort) {
-        shellWindow?.close();
-        shellWindow = null;
-        shellLocalPort = null;
-      }
       try {
         const key = cachedIdentityPublicKey() ?? (await identityPublicKey());
-        const storage = await local.moveStorage(id, root, key, (p) => liveAuthWindow()?.webContents.send("aw:storage-progress", { slug: id, ...p }));
+        const storage = await local.moveStorage(id, root, key, (p) => liveAuthWindow()?.webContents.send("aw:storage-progress", { slug: id, ...p }), () => {
+          // Called once the checks passed, right before the workspace stops.
+          if (shellLocalPort === ws.uiPort) {
+            shellWindow?.close();
+            shellWindow = null;
+            shellLocalPort = null;
+          }
+        });
         return { ok: true, data: { location: storage ? "external" : "default" } };
       } catch (err) {
         void logFailure("storage_move", err);
