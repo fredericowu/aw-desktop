@@ -109,7 +109,7 @@ describe("hdiutil plist parsing", () => {
     expect(parseInfo(INFO)).toEqual([
       { path: "/Volumes/Extreme SSD/aw-desktop/aw-disk.sparseimage", mountPoint: "/Volumes/AW Disk" },
       { path: "/tmp/other.dmg", mountPoint: null },
-    ]);
+    ].map((x, i) => ({ ...x, device: i === 0 ? "/dev/disk7" : "/dev/disk9" })));
     expect(parseInfo("")).toEqual([]);
   });
   it("imageContaining resolves a folder inside the mounted volume to its image", async () => {
@@ -226,6 +226,16 @@ describe("remount and eject", () => {
     const run: Hdiutil = async (a) => (calls.push(a), a[0] === "info" ? ok("<plist><dict><key>images</key><array/></dict></plist>") : ok(ATTACH.replace("AW Disk &amp; Co", "AW Disk")));
     await ensureImageMounted({ path, mountPoint: "/Volumes/AW Disk" }, run);
     expect(calls[1]).toEqual(["attach", "-noverify", "-noautoopen", "-plist", path]);
+  });
+  it("attached without a mounted volume: detaches the device, then attaches and mounts", async () => {
+    const d = dir();
+    const path = join(d, "a.sparseimage");
+    writeFileSync(path, "x");
+    const half = `<plist><dict><key>images</key><array><dict><key>image-path</key><string>${path}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk9</string></dict></array></dict></array></dict></plist>`;
+    const calls: string[][] = [];
+    const run: Hdiutil = async (a) => (calls.push(a), a[0] === "info" ? ok(half) : a[0] === "attach" ? ok(ATTACH.replace("AW Disk &amp; Co", "AW Disk")) : ok());
+    await ensureImageMounted({ path, mountPoint: "/Volumes/AW Disk" }, run);
+    expect(calls.map((c) => c.slice(0, 2).join(" "))).toEqual(["info -plist", "detach /dev/disk9", "attach -noverify"]);
   });
   it("host drive missing: refuses with the connect-the-drive reason, never calls attach", async () => {
     const calls: string[][] = [];

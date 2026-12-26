@@ -117,6 +117,8 @@ export function parseAttach(xml: string): { mountPoint: string } | null {
 export interface AttachedImage {
   path: string;
   mountPoint: string | null;
+  /** Whole-disk device node (`/dev/diskN`), used to detach an image that is attached without a mounted volume. */
+  device: string | null;
 }
 
 /** `hdiutil info -plist` output -> every attached image and where its volume is mounted (null when attached without a mount). */
@@ -128,7 +130,8 @@ export function parseInfo(xml: string): AttachedImage[] {
     if (!isObj(img) || typeof img["image-path"] !== "string") continue;
     const ents = Array.isArray(img["system-entities"]) ? img["system-entities"] : [];
     const mp = ents.find((e) => isObj(e) && typeof e["mount-point"] === "string");
-    out.push({ path: img["image-path"], mountPoint: isObj(mp) ? (mp["mount-point"] as string) : null });
+    const dev = ents.find((e) => isObj(e) && typeof e["dev-entry"] === "string");
+    out.push({ path: img["image-path"], mountPoint: isObj(mp) ? (mp["mount-point"] as string) : null, device: isObj(dev) ? (dev["dev-entry"] as string) : null });
   }
   return out;
 }
@@ -268,7 +271,10 @@ export async function ensureImageMounted(image: { path: string; mountPoint: stri
   const cur = (await attachedImages(run)).find((a) => samePath(a.path, image.path));
   if (cur) {
     if (cur.mountPoint && samePath(cur.mountPoint, image.mountPoint)) return;
-    throw new ImageUnavailableError("the AW disk image is mounted somewhere else", image.path);
+    if (cur.mountPoint) throw new ImageUnavailableError("the AW disk image is mounted somewhere else", image.path);
+    // Attached with no mounted volume (half-failed attach, or the volume was unmounted by hand): detach it, then attach normally below.
+    const d = cur.device ? await run(["detach", cur.device]) : null;
+    if (!d || d.code !== 0) throw new ImageUnavailableError(`the AW disk image is attached but not mounted and could not be reset (${d ? tail(d.stderr || d.stdout) : "no device"})`, image.path);
   }
   if (!existsSync(image.path)) throw new ImageUnavailableError("the drive that holds the AW disk image is not connected", image.path);
   const r = await run(["attach", "-noverify", "-noautoopen", "-plist", image.path]);
