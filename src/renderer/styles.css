@@ -283,3 +283,16 @@ button.secondary:disabled {
 .perm-setup-card { max-width: 480px; padding: 20px; border-radius: 12px; background: #fff; color: #111; }
 .perm-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 12px 0; }
 .perm-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+
+/* Storage picker: every line (path, check result, error) on its own row, so the error text never runs on after the path. */
+.storage-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.storage-picker > span {
+  display: block;
+  overflow-wrap: anywhere;
+}

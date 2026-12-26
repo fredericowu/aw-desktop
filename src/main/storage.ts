@@ -152,6 +152,13 @@ export function parseDiskutilFsType(plist: string): string | null {
   return m && m[1] ? m[1].trim().toLowerCase() : null;
 }
 
+/** `df -P <path>` -> the device node and mount point of the volume holding it. `diskutil info` only accepts those, never a plain subfolder. */
+export function parseDfVolume(out: string): { device: string; mount: string } | null {
+  const line = out.split("\n").map((l) => l.trimEnd()).filter(Boolean).pop();
+  const m = line ? /^(\/dev\/\S+)\s+\d+\s+\d+\s+\d+\s+\d+%\s+(\/.*)$/.exec(line) : null;
+  return m && m[1] && m[2] ? { device: m[1], mount: m[2] } : null;
+}
+
 /** APFS and HFS+ only: they keep POSIX modes, ownership, symlinks and sparse files, which postgres and the VM disk need. */
 export const isAllowedFs = (t: string | null): boolean => t === "apfs" || t === "hfs";
 
