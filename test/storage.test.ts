@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   MARKER_NAME, MoveError, StorageUnavailableError, assertStorageReady, checkTarget, compareTree, copyFileSparse, copyTree, deletePreviousCopies,
-  isAllowedFs, moveWorkspaceStorage, parseDiskutilFsType, prepareFreshStorage, storageLayout, type MoveDeps, type PreviousStorage, type StoragePaths, type TargetProbes, type WorkspaceStorage,
+  isAllowedFs, moveWorkspaceStorage, parseDfVolume, parseDiskutilFsType, prepareFreshStorage, storageLayout, type MoveDeps, type PreviousStorage, type StoragePaths, type TargetProbes, type WorkspaceStorage,
 } from "../src/main/storage";
 import { classifyError } from "../src/main/errorClassifier";
 import { LocalRegistry } from "../src/main/localRegistry";
@@ -63,6 +63,15 @@ describe("parsing and filesystem allowlist", () => {
     const plist = "<dict><key>FilesystemName</key><string>APFS</string><key>FilesystemType</key><string>apfs</string></dict>";
     expect(parseDiskutilFsType(plist)).toBe("apfs");
     expect(parseDiskutilFsType("<dict></dict>")).toBeNull();
+  });
+  it("resolves the device and mount point from real df -P output (diskutil rejects a plain subfolder)", () => {
+    const home = "Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk3s5 1953595632 1500000000 400000000 79% /System/Volumes/Data\n";
+    expect(parseDfVolume(home)).toEqual({ device: "/dev/disk3s5", mount: "/System/Volumes/Data" });
+    const ext = "Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk5s2 1000 10 990 2% /Volumes/Extreme SSD\n";
+    expect(parseDfVolume(ext)).toEqual({ device: "/dev/disk5s2", mount: "/Volumes/Extreme SSD" });
+    expect(parseDfVolume("")).toBeNull();
+    expect(parseDfVolume("df: /nope: No such file or directory\n")).toBeNull();
+    expect(parseDfVolume("map auto_home 0 0 0 100% /System/Volumes/Data/home")).toBeNull();
   });
   it("allows APFS and HFS+ only", () => {
     expect(["apfs", "hfs"].every(isAllowedFs)).toBe(true);

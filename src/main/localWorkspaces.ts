@@ -11,7 +11,7 @@ import { fileStore, LocalRegistry, probeLoopbackPortBothFamilies, registryPath, 
 import { ensureWslConfig } from "./wslConfig";
 import { LocalRuntime, PortConflictError, upgradeAvailable, workspacePaths, type RuntimeConfig, type StartOptions } from "./localRuntime";
 import {
-  STORAGE_DIR, assertStorageReady, checkTarget, isAllowedFs, deletePreviousCopies, moveWorkspaceStorage, parseDiskutilFsType, prepareFreshStorage,
+  STORAGE_DIR, assertStorageReady, checkTarget, isAllowedFs, deletePreviousCopies, moveWorkspaceStorage, parseDfVolume, parseDiskutilFsType, prepareFreshStorage,
   type MovePhase, type StoragePaths, type TargetProbes, type TargetResult, type WorkspaceStorage,
 } from "./storage";
 import { platformFor, type EnginePlatform } from "./enginePlatform";
@@ -91,10 +91,24 @@ export function uiStaticDir(): string {
 
 /** Real host probes for the storage checks: `diskutil` names the filesystem, statfs the free space. */
 export const hostProbes: TargetProbes = {
-  fsType: (path) =>
-    new Promise((resolve) => {
-      execFile("/usr/sbin/diskutil", ["info", "-plist", path], { timeout: 15_000 }, (err, stdout) => resolve(err ? null : parseDiskutilFsType(String(stdout))));
-    }),
+  fsType: async (path) => {
+    // `diskutil info` takes a device node or a mount point, not a subfolder: resolve the volume first, and stay unknown (refused) if that fails.
+    const run = (cmd: string, args: string[]) =>
+      new Promise<string | null>((resolve) => execFile(cmd, args, { timeout: 15_000 }, (err, stdout) => resolve(err ? null : String(stdout))));
+    let real: string;
+    try {
+      real = realpathSync(path);
+    } catch {
+      return null;
+    }
+    const vol = parseDfVolume((await run("/bin/df", ["-P", real])) ?? "");
+    if (!vol) return null;
+    for (const target of [vol.device, vol.mount]) {
+      const t = parseDiskutilFsType((await run("/usr/sbin/diskutil", ["info", "-plist", target])) ?? "");
+      if (t) return t;
+    }
+    return null;
+  },
   freeBytes: (path) => {
     try {
       const s = statfsSync(path);
