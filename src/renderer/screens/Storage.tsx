@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { IMAGE_MAX_GB, IMAGE_MIN_GB, defaultImageRequest, validateImageRequest } from "../../shared/diskImage";
 import type { StorageCheck, StorageInfo, StorageProgress, StorageVolume, WorkspaceInfo } from "../../shared/types";
 
 const gb = (b: number | null): string => (b === null ? "unknown" : `${Math.max(0, Math.floor(b / 1024 ** 3))} GB free`);
@@ -20,6 +21,69 @@ export function progressText(p: StorageProgress): string {
   return base;
 }
 
+/** Form to create an APFS disk image on a drive. Validation runs live; main re-validates before hdiutil runs. */
+export function DiskImageForm({ volume, onCreated, onCancel }: { volume: StorageVolume; onCreated: (mountPoint: string) => void; onCancel: () => void }) {
+  const def = defaultImageRequest(volume.path, volume.freeBytes);
+  const [path, setPath] = useState(def.path);
+  const [size, setSize] = useState(String(def.sizeGb));
+  const [volname, setVolname] = useState(def.volname);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const sizeGb = Number(size);
+  const problem = validateImageRequest({ path, sizeGb: size.trim() === "" ? NaN : sizeGb, volname }, volume.freeBytes);
+
+  async function create() {
+    if (problem || busy) return;
+    setBusy(true);
+    setError(null);
+    const r = (await window.aw.storageImageCreate?.({ path, sizeGb, volname })) ?? { ok: false as const, code: "unsupported", message: "Disk images are not available in this version." };
+    setBusy(false);
+    if (r.ok) onCreated(r.mountPoint);
+    else setError(r.message);
+  }
+
+  return (
+    <div className="image-form" data-testid="image-form">
+      <strong>Create an AW disk image on “{volume.name}”</strong>
+      <span className="dim">
+        The disk image is one file that grows as the workspace uses space, up to the size you choose. Keep this drive connected: the workspace cannot start without it. Nothing else on the drive is changed.
+      </span>
+      <label>
+        Image file
+        <input data-testid="image-path" value={path} disabled={busy} onChange={(e) => setPath(e.target.value)} />
+      </label>
+      <button
+        className="secondary"
+        data-testid="image-browse"
+        disabled={busy}
+        onClick={async () => {
+          const p = await window.aw.storageChooseImagePath?.(path);
+          if (p) setPath(p);
+        }}
+      >
+        Choose file location...
+      </button>
+      <label>
+        Size cap (GB, {IMAGE_MIN_GB} to {IMAGE_MAX_GB})
+        <input data-testid="image-size" inputMode="numeric" value={size} disabled={busy} onChange={(e) => setSize(e.target.value)} />
+      </label>
+      <label>
+        Volume name
+        <input data-testid="image-volname" value={volname} disabled={busy} onChange={(e) => setVolname(e.target.value)} />
+      </label>
+      {problem && <span className="dim" data-testid="image-problem">{problem}</span>}
+      {error && <span className="error" role="alert" data-testid="image-error">{error}</span>}
+      {busy && <span className="dim" data-testid="image-busy">Creating the disk image...</span>}
+      <button className="primary" data-testid="image-create" disabled={!!problem || busy} onClick={() => void create()}>
+        Create disk image
+      </button>
+      <button className="link" data-testid="image-cancel" disabled={busy} onClick={onCancel}>
+        Cancel
+      </button>
+    </div>
+  );
+}
+
 /** Choose a destination: this Mac (optional) or a mounted drive or any folder. Runs the dry-run checks before it reports a pick. */
 export function StoragePicker({
   slug,
@@ -37,9 +101,11 @@ export function StoragePicker({
   const [selected, setSelected] = useState<string | null | undefined>(undefined);
   const [check, setCheck] = useState<StorageCheck | null>(null);
   const [checking, setChecking] = useState(false);
+  const [imageOn, setImageOn] = useState<StorageVolume | null>(null);
 
+  const loadVolumes = () => window.aw.storageVolumes?.().then((v) => setVolumes(v ?? []));
   useEffect(() => {
-    void window.aw.storageVolumes?.().then((v) => setVolumes(v ?? []));
+    void loadVolumes();
   }, []);
 
   async function choose(root: string | null) {
@@ -62,17 +128,32 @@ export function StoragePicker({
         </button>
       )}
       {volumes.map((v) => (
-        <button
-          key={v.path}
-          className={selected === v.path ? "primary" : "secondary"}
-          data-testid={`storage-volume-${v.name}`}
-          disabled={!v.allowed}
-          title={v.allowed ? undefined : "This drive needs APFS or Mac OS Extended format."}
-          onClick={() => void choose(v.path)}
-        >
-          {v.name} <span className="dim">· {gb(v.freeBytes)}{v.allowed ? "" : " · can't be used (format)"}</span>
-        </button>
+        <div className="storage-volume" key={v.path}>
+          <button
+            className={selected === v.path ? "primary" : "secondary"}
+            data-testid={`storage-volume-${v.name}`}
+            disabled={!v.allowed}
+            title={v.allowed ? undefined : "This drive needs APFS or Mac OS Extended format. You can create an AW disk image on it instead."}
+            onClick={() => void choose(v.path)}
+          >
+            {v.name} <span className="dim">· {gb(v.freeBytes)}{v.allowed ? "" : " · can't be used as is (format)"}</span>
+          </button>
+          <button className="link" data-testid={`storage-image-${v.name}`} onClick={() => setImageOn(v)}>
+            {v.allowed ? "Or create an AW disk image on this drive" : "Create an AW disk image on this drive"}
+          </button>
+        </div>
       ))}
+      {imageOn && (
+        <DiskImageForm
+          volume={imageOn}
+          onCancel={() => setImageOn(null)}
+          onCreated={(mountPoint) => {
+            setImageOn(null);
+            void loadVolumes();
+            void choose(mountPoint);
+          }}
+        />
+      )}
       <button
         className="secondary"
         data-testid="storage-browse"
@@ -132,6 +213,18 @@ export function StorageModal({ ws, onClose, onChanged }: { ws: WorkspaceInfo; on
     reload();
   }
 
+  async function eject() {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    const r = await window.aw.storageEject!(ws.name);
+    setBusy(false);
+    if (r.ok) setDone("The disk image was ejected and the workspaces on it were stopped. Open this workspace again to mount it and start it.");
+    else setError(r.error ?? "The disk image could not be ejected.");
+    onChanged();
+    reload();
+  }
+
   async function deleteOld() {
     setBusy(true);
     const r = await window.aw.storageDeletePrevious!(ws.name);
@@ -165,6 +258,16 @@ export function StorageModal({ ws, onClose, onChanged }: { ws: WorkspaceInfo; on
                 </span>
                 <StoragePicker slug={ws.name} allowDefault={info.location === "external"} onPick={(root, ok) => setPick({ root, ok })} />
               </>
+            )}
+            {info.image && (
+              <span className="dim" data-testid="storage-image-info">
+                Disk image: {info.image.path} ({info.image.mounted ? "mounted" : "not mounted"})
+              </span>
+            )}
+            {info.image?.mounted && !busy && (
+              <button className="link" data-testid="storage-eject" onClick={() => void eject()}>
+                Eject the disk image
+              </button>
             )}
             {busy && progress && <span className="dim" data-testid="storage-progress">{progressText(progress)}</span>}
             {busy && !progress && <span className="dim">Working...</span>}

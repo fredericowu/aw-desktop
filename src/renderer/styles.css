@@ -296,3 +296,8 @@ button.secondary:disabled {
   display: block;
   overflow-wrap: anywhere;
 }
+
+.storage-volume { display: flex; flex-direction: column; gap: 2px; align-items: stretch; }
+.image-form { display: flex; flex-direction: column; gap: 8px; align-items: stretch; padding: 8px 0; }
+.image-form label { display: flex; flex-direction: column; gap: 2px; }
+.image-form > span { display: block; overflow-wrap: anywhere; }

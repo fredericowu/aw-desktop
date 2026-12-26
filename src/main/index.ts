@@ -25,6 +25,7 @@ import { createBannerView } from "./bannerView";
 import { RecoveryBanner } from "./recoveryBanner";
 import { LocalLimitReachedError } from "./localRegistry";
 import { MoveError } from "./storage";
+import type { ImageRequest } from "../shared/diskImage";
 import { openIfCurrent, SessionScope, type SessionHandle, SetupSlot, scopedExclusive } from "./localBootstrap";
 import { advance, complete, fail, startProgress } from "../shared/bootstrapState";
 import { ENGINE_PREFLIGHT_COPY, UPGRADE_COPY, reclaimedCopy } from "../shared/errorCopy";
@@ -912,6 +913,47 @@ function registerIpcHandlers(): void {
       }
     });
   });
+  // ---- APFS disk image on a non-APFS drive (card 4425bf3b) ----
+  ipcMain.handle("aw:storageImageCheck", (_e, req: ImageRequest) => local.previewStorageImage(req));
+  ipcMain.handle("aw:storageImageCreate", async (_e, req: ImageRequest) => {
+    try {
+      return await local.createStorageImage(req);
+    } catch (err) {
+      void logFailure("storage_image_create", err);
+      return { ok: false, code: "create_failed", message: "The disk image could not be created. Nothing was changed." };
+    }
+  });
+  ipcMain.handle("aw:storageChooseImagePath", async (_e, defaultPath: string) => {
+    const win = liveAuthWindow();
+    const opts = { title: "Where to create the AW disk image", defaultPath: typeof defaultPath === "string" && defaultPath ? defaultPath : undefined, buttonLabel: "Use this file", properties: ["createDirectory" as const] };
+    const r = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
+    return r.canceled || !r.filePath ? null : r.filePath;
+  });
+  ipcMain.handle("aw:storageEject", async (_e, id: string): Promise<ApiResult<null>> => {
+    if (!currentToken) return { ok: false, error: "session_lost" };
+    return scopedExclusive<ApiResult<null>>(setupSlot, sessionScope, BUSY, async () => {
+      const ws = local.registry.get(id);
+      if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
+      const affected = local.workspacesOnImage(id);
+      try {
+        for (const w of affected) {
+          const row = local.registry.get(w);
+          if (row && shellLocalPort === row.uiPort) {
+            shellWindow?.close();
+            shellWindow = null;
+            shellLocalPort = null;
+          }
+        }
+        const r = await local.ejectStorageImage(id);
+        return r.ok ? { ok: true, data: null } : { ok: false, error: r.message, code: "eject_failed" };
+      } catch (err) {
+        void logFailure("storage_eject", err);
+        return apiFailure(err, "eject_failed");
+      } finally {
+        for (const w of affected) if (local.registry.get(w)) liveAuthWindow()?.webContents.send("aw:workspace-status", local_row(w));
+      }
+    });
+  });
   ipcMain.handle("aw:storageDeletePrevious", async (_e, id: string): Promise<ApiResult<{ removed: number }>> => {
     const ws = local.registry.get(id);
     if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
@@ -1007,6 +1049,7 @@ app.whenReady().then(async () => {
     void checkForUpdates();
   });
   local.setDesktopBridge(desktopBridge);
+  void local.mountStorageImages(); // reattach disk images of external-drive workspaces (best effort; the start guard reports the rest)
   startLocalSupervisor();
   void refreshLoop();
   void checkForUpdates();

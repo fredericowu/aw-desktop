@@ -22,6 +22,10 @@ const bridge: AwBridge = {
   storageCheck: (slug, root) => ipcRenderer.invoke("aw:storageCheck", slug, root),
   storageMove: (slug, root) => ipcRenderer.invoke("aw:storageMove", slug, root),
   storageDeletePrevious: (slug) => ipcRenderer.invoke("aw:storageDeletePrevious", slug),
+  storageImageCheck: (req) => ipcRenderer.invoke("aw:storageImageCheck", req),
+  storageImageCreate: (req) => ipcRenderer.invoke("aw:storageImageCreate", req),
+  storageChooseImagePath: (defaultPath) => ipcRenderer.invoke("aw:storageChooseImagePath", defaultPath),
+  storageEject: (slug) => ipcRenderer.invoke("aw:storageEject", slug),
   onStorageProgress: (cb: (p: StorageProgress) => void) => {
     const listener = (_event: unknown, next: StorageProgress) => cb(next);
     ipcRenderer.on("aw:storage-progress", listener);

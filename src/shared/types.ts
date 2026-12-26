@@ -1,3 +1,4 @@
+import type { ImageCreateResult, ImageRequest } from "./diskImage";
 import type { PreflightResult } from "./preflight";
 import type { FailureCode } from "./errorCopy";
 export interface AwUser {
@@ -118,6 +119,14 @@ export interface AwBridge {
   storageMove?(slug: string, root: string | null): Promise<ApiResult<{ location: "default" | "external" }>>;
   /** Explicit delete of the copies a move kept. */
   storageDeletePrevious?(slug: string): Promise<ApiResult<{ removed: number }>>;
+  /** APFS disk image on a non-APFS drive (macOS). Dry-run of the form: null = acceptable. */
+  storageImageCheck?(req: ImageRequest): Promise<{ ok: true } | { ok: false; code: string; message: string }>;
+  /** Create the sparse image and mount it; the picker then runs the normal checks on the mount point. */
+  storageImageCreate?(req: ImageRequest): Promise<ImageCreateResult>;
+  /** Native save dialog for the image file; null when cancelled. */
+  storageChooseImagePath?(defaultPath: string): Promise<string | null>;
+  /** Stop the workspaces on this workspace's disk image, then eject it. */
+  storageEject?(slug: string): Promise<ApiResult<null>>;
   onStorageProgress?(cb: (p: StorageProgress) => void): () => void;
   /** Start (or resume / retry) an existing local workspace and open it. Never creates one. */
   finishLocalSetup(slug: string): Promise<ApiResult<null>>;
@@ -149,6 +158,8 @@ export interface StorageInfo {
   reason: string | null;
   previous: { paths: string[]; at: string } | null;
   defaultFreeBytes: number | null;
+  /** Present when the workspace lives on an APFS disk image. */
+  image?: { path: string; mounted: boolean } | null;
 }
 export interface StorageVolume {
   name: string;
