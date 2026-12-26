@@ -11,9 +11,11 @@ import { fileStore, LocalRegistry, probeLoopbackPortBothFamilies, registryPath, 
 import { ensureWslConfig } from "./wslConfig";
 import { LocalRuntime, PortConflictError, upgradeAvailable, workspacePaths, type RuntimeConfig, type StartOptions } from "./localRuntime";
 import {
-  STORAGE_DIR, assertStorageReady, checkTarget, isAllowedFs, deletePreviousCopies, moveWorkspaceStorage, parseDfVolume, parseDiskutilFsType, prepareFreshStorage,
+  STORAGE_DIR, StorageUnavailableError, assertStorageReady, checkTarget, isAllowedFs, deletePreviousCopies, moveWorkspaceStorage, parseDfVolume, parseDiskutilFsType, prepareFreshStorage,
   type MovePhase, type StoragePaths, type TargetProbes, type TargetResult, type WorkspaceStorage,
 } from "./storage";
+import { ImageUnavailableError, createAndMountImage, detachImage, ensureImageMounted, hostHdiutil, imageContaining } from "./diskImage";
+import { validateImageRequest, type ImageCreateResult, type ImageRequest } from "../shared/diskImage";
 import { platformFor, type EnginePlatform } from "./enginePlatform";
 import type { BootstrapStepId, WorkspaceInfo } from "../shared/types";
 import { LOCAL_PLACEMENT } from "../shared/workspaces";
@@ -315,6 +317,7 @@ export class LocalWorkspaces {
     for (let attempt = 0; ; attempt++) {
       const { workspace } = await this.reconcile(id, avoid);
       // Before anything is created: a missing drive must never become an empty install on this Mac.
+      await this.ensureStorageImage(workspace.storage);
       assertStorageReady(id, workspace.storage, this.storagePaths(id));
       try {
         await this.runtime.start(workspace, opts);
@@ -424,7 +427,7 @@ export class LocalWorkspaces {
   }
 
   /** What the Storage dialog shows for one workspace. */
-  storageInfo(id: string): { supported: boolean; location: "default" | "external"; root: string | null; available: boolean; reason: string | null; previous: { paths: string[]; at: string } | null; defaultFreeBytes: number | null } {
+  storageInfo(id: string): { supported: boolean; location: "default" | "external"; root: string | null; available: boolean; reason: string | null; previous: { paths: string[]; at: string } | null; defaultFreeBytes: number | null; image: { path: string; mounted: boolean } | null } {
     const ws = this.registry.get(id);
     if (!ws) throw new Error(`unknown local workspace ${id}`);
     let available = true;
@@ -443,7 +446,73 @@ export class LocalWorkspaces {
       reason,
       previous: ws.previousStorage ?? null,
       defaultFreeBytes: hostProbes.freeBytes(homedir()),
+      image: ws.storage?.image ? { path: ws.storage.image.path, mounted: existsSync(ws.storage.root) } : null,
     };
+  }
+
+  // ---- APFS disk image on a non-APFS drive (card 4425bf3b) ----
+
+  /** Remount the workspace's disk image when it is not attached. A missing host drive surfaces as the usual unavailable-storage error. */
+  async ensureStorageImage(storage: WorkspaceStorage | undefined): Promise<void> {
+    if (!storage?.image) return;
+    try {
+      await ensureImageMounted(storage.image, hostHdiutil.run);
+    } catch (err) {
+      if (err instanceof ImageUnavailableError) throw new StorageUnavailableError(err.reason, storage.root);
+      throw err;
+    }
+  }
+
+  /** App launch: attach every recorded disk image that is not mounted. Best effort; the start guard reports what is still missing. */
+  async mountStorageImages(): Promise<void> {
+    if (!this.storageSupported()) return;
+    for (const ws of this.registry.list()) {
+      try {
+        await this.ensureStorageImage(ws.storage);
+      } catch {
+        // surfaced by the start guard and the Storage dialog
+      }
+    }
+  }
+
+  /** Dry-run of the create form: what the owner would be refused for, without touching the drive. */
+  previewStorageImage(req: ImageRequest): { ok: true } | { ok: false; code: string; message: string } {
+    if (!this.storageSupported()) return { ok: false, code: "unsupported_platform", message: "Disk images are only available on a Mac." };
+    const anc = (() => {
+      let cur = dirname(req.path);
+      while (!existsSync(cur) && dirname(cur) !== cur) cur = dirname(cur);
+      return cur;
+    })();
+    const problem = validateImageRequest(req, hostProbes.freeBytes(anc));
+    if (problem) return { ok: false, code: "invalid_request", message: problem };
+    if (existsSync(req.path)) return { ok: false, code: "path_exists", message: "A file already exists at that path. Choose a different file name." };
+    return { ok: true };
+  }
+
+  createStorageImage(req: ImageRequest): Promise<ImageCreateResult> {
+    return createAndMountImage(req, { run: hostHdiutil.run, freeBytes: hostProbes.freeBytes, platform: process.platform });
+  }
+
+  /** The disk image behind `root`, as recorded on the workspace (derived here, never taken from the UI). */
+  private async imageFor(root: string | null): Promise<WorkspaceStorage["image"]> {
+    if (!root) return undefined;
+    const a = await imageContaining(root, hostHdiutil.run);
+    return a?.mountPoint ? { path: a.path, mountPoint: realpathSync(a.mountPoint) } : undefined;
+  }
+
+  /** Workspaces whose data is on the same disk image as `id`'s (they all stop before the image is ejected). */
+  workspacesOnImage(id: string): string[] {
+    const img = this.registry.get(id)?.storage?.image;
+    if (!img) return [];
+    return this.registry.list().filter((w) => w.storage?.image?.path === img.path).map((w) => w.id);
+  }
+
+  /** Stop every workspace on this workspace's disk image, then eject it. Never forces. */
+  async ejectStorageImage(id: string): Promise<{ ok: true } | { ok: false; message: string }> {
+    const img = this.registry.get(id)?.storage?.image;
+    if (!img) return { ok: false, message: "This workspace is not on a disk image." };
+    for (const w of this.workspacesOnImage(id)) await this.stop(w);
+    return detachImage(img.mountPoint, hostHdiutil.run);
   }
 
   /** Dry-run of the destination checks (what the picker shows before the owner confirms). */
@@ -484,8 +553,9 @@ export class LocalWorkspaces {
   async prepareStorage(id: string, root: string): Promise<void> {
     const ws = this.registry.get(id);
     if (!ws) throw new Error(`unknown local workspace ${id}`);
-    const storage = await prepareFreshStorage(root, id, this.storagePaths(id), process.platform, this.protectedDirs(), hostProbes);
-    this.registry.setStorage(id, storage);
+    const fresh = await prepareFreshStorage(root, id, this.storagePaths(id), process.platform, this.protectedDirs(), hostProbes);
+    const image = await this.imageFor(fresh.root);
+    this.registry.setStorage(id, image ? { ...fresh, image } : fresh);
   }
 
   /** Move ONE workspace's data to `root` (null = back to the default disk). Caller holds the setup slot. Other workspaces are untouched. */
@@ -495,6 +565,7 @@ export class LocalWorkspaces {
     if (!ws) throw new Error(`unknown local workspace ${id}`);
     if (this.shuttingDown) throw new Error("app is quitting");
     const wasRunning = this.running.has(id);
+    const image = await this.imageFor(root);
     const watched = this.supervisor.watching(id);
     this.supervisor.unwatch(id);
     const p = (async () => {
@@ -518,10 +589,11 @@ export class LocalWorkspaces {
         start: async () => {
           await this.start(id, authPublicKey, () => undefined);
         },
-        persist: (storage, previous) => this.registry.setStorage(id, storage, previous),
+        // The undo path persists the OLD storage object, which must keep its own image record.
+        persist: (storage, previous) => this.registry.setStorage(id, storage && storage !== ws.storage && image ? { ...storage, image } : storage, previous),
         onProgress,
       });
-      return r.storage;
+      return r.storage && image ? { ...r.storage, image } : r.storage;
     })();
     this.recovering = p;
     try {

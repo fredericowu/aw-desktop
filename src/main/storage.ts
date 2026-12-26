@@ -36,6 +36,8 @@ export interface WorkspaceStorage {
   /** Real folder behind `<dataRoot>/<id>`. */
   data: string;
   movedAt: string;
+  /** Set when `root` is the volume of an APFS disk image kept on another drive: the start guard remounts it. */
+  image?: { path: string; mountPoint: string };
 }
 
 /** Copies a move left behind. Nothing deletes them but an explicit user action. */
@@ -99,7 +101,10 @@ export function assertStorageReady(id: string, storage: WorkspaceStorage | undef
     return;
   }
   const lay = storageLayout(storage.root, id);
-  if (!existsSync(storage.root)) throw new StorageUnavailableError("the drive is not connected", storage.root);
+  if (!existsSync(storage.root)) {
+    const reason = !storage.image ? "the drive is not connected" : existsSync(storage.image.path) ? "the AW disk image is not mounted" : "the drive that holds the AW disk image is not connected";
+    throw new StorageUnavailableError(reason, storage.root);
+  }
   let marker: MarkerFile | null = null;
   try {
     marker = JSON.parse(readFileSync(lay.marker, "utf8")) as MarkerFile;

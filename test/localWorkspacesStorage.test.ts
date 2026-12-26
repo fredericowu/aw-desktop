@@ -9,6 +9,7 @@ import { LocalWorkspaces, hostProbes } from "../src/main/localWorkspaces";
 import { LocalRegistry, fileStore } from "../src/main/localRegistry";
 import { LocalRuntime } from "../src/main/localRuntime";
 import { storageLayout } from "../src/main/storage";
+import { hostHdiutil } from "../src/main/diskImage";
 
 // Throwaway roots only: nothing here touches ~/.awd or ~/aw-workspaces.
 const dirs: string[] = [];
@@ -116,5 +117,83 @@ describe("LocalWorkspaces storage (per workspace)", () => {
     expect(await lw.checkStorageTarget(null, drive)).toMatchObject({ ok: true });
     vi.spyOn(hostProbes, "fsType").mockResolvedValue("exfat");
     expect(await lw.checkStorageTarget(null, drive)).toMatchObject({ ok: false, code: "bad_filesystem" });
+  });
+});
+
+describe("LocalWorkspaces on an APFS disk image (card 4425bf3b; hdiutil mocked, throwaway dirs)", () => {
+  const infoFor = (img: string, mp: string | null) =>
+    `<plist version="1.0"><dict><key>images</key><array>${img ? `<dict><key>image-path</key><string>${img}</string><key>system-entities</key><array>${mp ? `<dict><key>mount-point</key><string>${mp}</string></dict>` : ""}</array></dict>` : ""}</array></dict></plist>`;
+
+  it("a move onto a mounted image records the image, and the start guard remounts it after an eject", async () => {
+    const { calls, lw, registry, a } = await setup();
+    const hostDrive = mk("img-host-");
+    const mount = mk("img-mount-"); // stands in for /Volumes/AW Disk
+    const imagePath = join(hostDrive, "aw-disk.sparseimage");
+    writeFileSync(imagePath, "x");
+    let attached = true;
+    const hd: string[][] = [];
+    vi.spyOn(hostHdiutil, "run").mockImplementation(async (args) => {
+      hd.push(args);
+      if (args[0] === "info") return { code: 0, stdout: infoFor(attached ? imagePath : "", attached ? mount : null), stderr: "" };
+      if (args[0] === "attach") {
+        attached = true;
+        return { code: 0, stdout: `<plist version="1.0"><dict><key>system-entities</key><array><dict><key>mount-point</key><string>${mount}</string></dict></array></dict></plist>`, stderr: "" };
+      }
+      if (args[0] === "detach") {
+        attached = false;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    });
+    const st = await lw.moveStorage(a.id, mount, "key", () => undefined);
+    expect(st?.image).toEqual({ path: imagePath, mountPoint: mount });
+    expect(registry.get(a.id)?.storage?.image).toEqual({ path: imagePath, mountPoint: mount });
+    expect(lw.storageInfo(a.id)).toMatchObject({ available: true, image: { path: imagePath, mounted: true } });
+    expect(lw.workspacesOnImage(a.id)).toEqual([a.id]);
+
+    // Eject: the (not running) workspace is stopped, the image detached, the guard now names the image.
+    expect(await lw.ejectStorageImage(a.id)).toEqual({ ok: true });
+    expect(hd.some((c) => c[0] === "detach" && c[1] === mount)).toBe(true);
+    // simulate macOS removing the mount folder on detach
+    const markerDir = storageLayout(mount, a.id).base;
+    const saved = mount + ".away";
+    require("node:fs").renameSync(mount, saved);
+    expect(lw.storageInfo(a.id)).toMatchObject({ available: false, reason: expect.stringMatching(/AW disk image is not mounted/), image: { mounted: false } });
+    // Starting remounts first (attach is called), then the normal guard passes. The engine start itself is not under test.
+    require("node:fs").renameSync(saved, mount);
+    calls.length = 0;
+    attached = false;
+    hd.length = 0;
+    await lw.ensureStorageImage(registry.get(a.id)!.storage);
+    expect(hd.map((c) => c[0])).toEqual(["info", "attach"]);
+    expect(existsSync(markerDir)).toBe(true);
+  });
+
+  it("host drive unplugged: start is refused with storage_unavailable naming the drive, before any engine call", async () => {
+    const { calls, lw, registry, a } = await setup();
+    const hostDrive = mk("img-host-");
+    const mount = mk("img-mount-");
+    const imagePath = join(hostDrive, "aw-disk.sparseimage");
+    writeFileSync(imagePath, "x");
+    vi.spyOn(hostHdiutil, "run").mockImplementation(async (args) =>
+      args[0] === "info" ? { code: 0, stdout: infoFor(imagePath, mount), stderr: "" } : { code: 0, stdout: "", stderr: "" });
+    await lw.moveStorage(a.id, mount, "key", () => undefined);
+    // image detached and the host drive gone
+    vi.spyOn(hostHdiutil, "run").mockImplementation(async (args) => ({ code: 0, stdout: args[0] === "info" ? infoFor("", null) : "", stderr: "" }));
+    rmSync(hostDrive, { recursive: true, force: true });
+    rmSync(mount, { recursive: true, force: true });
+    calls.length = 0;
+    await expect(lw.start(a.id, "key", () => undefined)).rejects.toThrow(/storage_unavailable: the drive that holds the AW disk image is not connected/);
+    expect(calls).toEqual([]);
+    expect(registry.get(a.id)?.storage?.image).toBeDefined();
+  });
+
+  it("a plain folder (no image behind it) records no image", async () => {
+    const { lw, registry, a } = await setup();
+    vi.spyOn(hostHdiutil, "run").mockResolvedValue({ code: 0, stdout: infoFor("", null), stderr: "" });
+    const drive = mk("s1-drive-");
+    await lw.moveStorage(a.id, drive, "key", () => undefined);
+    expect(registry.get(a.id)?.storage?.image).toBeUndefined();
+    expect(lw.storageInfo(a.id).image).toBeNull();
   });
 });
