@@ -1,0 +1,19 @@
+name: Security scan
+
+# Thin caller for the shared report-only scan (Semgrep + Trivy + Gitleaks +
+# TruffleHog). Triggers are schedule + workflow_dispatch only: never add
+# pull_request or pull_request_target here (see the reusable file's header).
+on:
+  schedule:
+    - cron: "5 6 * * 2"
+  workflow_dispatch: {}
+
+jobs:
+  security-scan:
+    uses: fredericowu/aw-shared-workflows/.github/workflows/security-scan-reusable.yml@master
+    with:
+      runs_on: ${{ (startsWith(github.repository, 'tekflox/') || vars.AW_RUNNER == 'aw-baremetal') && '["self-hosted","aw-baremetal"]' || '"ubuntu-latest"' }}
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
