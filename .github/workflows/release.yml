@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       tag:
-        description: "Release an EXISTING tag (e.g. v0.1.43) instead of the dispatched ref. Always a prerelease."
+        description: "Release an EXISTING tag (e.g. v0.1.43) instead of the dispatched ref. Must equal v<package.json version>. A release that does not exist yet is created as a prerelease; an existing one keeps its state."
         type: string
         default: ""
       mac_runner:
@@ -279,6 +279,15 @@ jobs:
         # Pinned and sha256-verified in scripts/engine-ref; fails the job on any mismatch.
         shell: pwsh
         run: ./scripts/fetch-engine.ps1
+
+      - name: Require tag == v<package.json version>
+        # electron-builder --publish always targets the release named after package.json's version, not
+        # inputs.tag: refuse a dispatch whose tag would publish to a different release than macOS used.
+        if: inputs.tag != ''
+        shell: bash
+        run: |
+          v="v$(node -p "require('./package.json').version")"
+          [ "$v" = "${{ inputs.tag }}" ] || { echo "tag ${{ inputs.tag }} != $v" >&2; exit 1; }
 
       - name: Build
         run: npm run build
