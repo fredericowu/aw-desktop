@@ -242,7 +242,8 @@ button.secondary:disabled {
 
 .modal {
   max-width: 420px;
-  max-height: 100%;
+  max-height: calc(100vh - 48px);
+  min-height: 0;
   overflow-y: auto;
 }
 
@@ -297,7 +298,8 @@ button.secondary:disabled {
   overflow-wrap: anywhere;
 }
 
-.storage-volume { display: flex; flex-direction: column; gap: 2px; align-items: stretch; }
+.image-flow { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+.image-flow label { display: flex; flex-direction: column; gap: 2px; }
 .image-form { display: flex; flex-direction: column; gap: 8px; align-items: stretch; padding: 8px 0; }
 .image-form label { display: flex; flex-direction: column; gap: 2px; }
 .image-form > span { display: block; overflow-wrap: anywhere; }
