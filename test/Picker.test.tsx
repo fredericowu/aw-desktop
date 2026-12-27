@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Picker } from "../src/renderer/screens/Picker";
@@ -92,6 +93,31 @@ describe("Picker landing", () => {
     await waitFor(() => expect(b.finishLocalSetup).toHaveBeenCalledWith("local1a2b"));
     expect(b.createLocalWorkspace).not.toHaveBeenCalled();
     expect(b.pickWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("every row state puts Storage then Remove on one links row, under the primary button", async () => {
+    bridge({
+      storageInfo: vi.fn(async () => null) as unknown as AwBridge["storageInfo"],
+      workspaces: [
+        ws({ name: "pa", display_name: "P", status: "stopped" }),
+        ws({ name: "ru", display_name: "R", status: "running" }),
+        ws({ name: "na", display_name: "N", status: "needs_attention" }),
+      ],
+    });
+    render(<Picker state={state} />);
+    for (const [row, name] of [["pending-pa", "pa"], ["here-ru", "ru"], ["attention-na", "na"]]) {
+      const el = await screen.findByTestId(row);
+      const links = screen.getByTestId(`links-${name}`);
+      expect(links.className).toBe("row-links");
+      expect(links.parentElement).toBe(el);
+      const labels = Array.from(links.querySelectorAll("button")).map((b) => b.textContent);
+      expect(labels.slice(-2)).toEqual(["Storage", "Remove"]);
+      expect(el.lastElementChild).toBe(links);
+    }
+    const rule = /\.row-links \{([^}]*)\}/.exec(readFileSync("src/renderer/styles.css", "utf8"))?.[1] ?? "";
+    expect(rule).toMatch(/margin-top: 12px;/);
+    expect(rule).toMatch(/display: flex;/);
+    expect(rule).toMatch(/flex-wrap: wrap;/);
   });
 
   it("a running local row opens by id and reads 'Runs on this Mac'", async () => {
