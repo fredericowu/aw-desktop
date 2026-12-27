@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { IMAGE_MAX_GB, IMAGE_MIN_GB, defaultImageRequest, validateImageRequest } from "../../shared/diskImage";
 import type { StorageCheck, StorageInfo, StorageProgress, StorageVolume, WorkspaceInfo } from "../../shared/types";
 
@@ -19,6 +19,41 @@ export function progressText(p: StorageProgress): string {
     return `${base}: ${Math.min(100, Math.floor((p.doneBytes / p.totalBytes) * 100))}%`;
   }
   return base;
+}
+
+/** macOS system volumes that are never a sensible place for workspace data (Recovery, Preboot, VM, ...). */
+const SYSTEM_VOLUME = /^(recovery|.*\brecovery\b.*|preboot|update|xarts|iscpreboot|hardware|macos base system|com\.apple\..*)$/i;
+export const isSystemVolume = (name: string): boolean => name.startsWith(".") || SYSTEM_VOLUME.test(name.trim());
+
+/** Pick the host drive, then show the image form for it. Replaces the drive list so the file picker is in view. */
+function DiskImageFlow({ volumes, preferred, onCreated, onBack }: { volumes: StorageVolume[]; preferred: string | null; onCreated: (mountPoint: string) => void; onBack: () => void }) {
+  const first = volumes.find((v) => v.path === preferred) ?? volumes.find((v) => !v.allowed) ?? volumes[0];
+  const [hostPath, setHostPath] = useState(first.path);
+  const host = volumes.find((v) => v.path === hostPath) ?? first;
+  const top = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    top.current?.scrollIntoView?.({ block: "start" });
+  }, []);
+  return (
+    <div className="image-flow" data-testid="image-flow" ref={top}>
+      <button className="link" data-testid="image-back" onClick={onBack}>
+        Back to drives
+      </button>
+      {volumes.length > 1 && (
+        <label>
+          Drive to hold the disk image
+          <select data-testid="image-host" value={host.path} onChange={(e) => setHostPath(e.target.value)}>
+            {volumes.map((v) => (
+              <option key={v.path} value={v.path}>
+                {v.name} ({gb(v.freeBytes)})
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <DiskImageForm key={host.path} volume={host} onCreated={onCreated} onCancel={onBack} />
+    </div>
+  );
 }
 
 /** Form to create an APFS disk image on a drive. Validation runs live; main re-validates before hdiutil runs. */
@@ -101,7 +136,7 @@ export function StoragePicker({
   const [selected, setSelected] = useState<string | null | undefined>(undefined);
   const [check, setCheck] = useState<StorageCheck | null>(null);
   const [checking, setChecking] = useState(false);
-  const [imageOn, setImageOn] = useState<StorageVolume | null>(null);
+  const [imageOpen, setImageOpen] = useState(false);
 
   const loadVolumes = () => window.aw.storageVolumes?.().then((v) => setVolumes(v ?? []));
   useEffect(() => {
@@ -120,6 +155,24 @@ export function StoragePicker({
     onPick(root, r.ok);
   }
 
+  const shown = volumes.filter((v) => !isSystemVolume(v.name));
+  if (imageOpen && shown.length > 0) {
+    return (
+      <div className="storage-picker" data-testid="storage-picker">
+        <DiskImageFlow
+          volumes={shown}
+          preferred={typeof selected === "string" ? selected : null}
+          onBack={() => setImageOpen(false)}
+          onCreated={(mountPoint) => {
+            setImageOpen(false);
+            void loadVolumes();
+            void choose(mountPoint);
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="storage-picker" data-testid="storage-picker">
       {allowDefault && (
@@ -127,32 +180,22 @@ export function StoragePicker({
           This Mac (default location)
         </button>
       )}
-      {volumes.map((v) => (
-        <div className="storage-volume" key={v.path}>
-          <button
-            className={selected === v.path ? "primary" : "secondary"}
-            data-testid={`storage-volume-${v.name}`}
-            disabled={!v.allowed}
-            title={v.allowed ? undefined : "This drive needs APFS or Mac OS Extended format. You can create an AW disk image on it instead."}
-            onClick={() => void choose(v.path)}
-          >
-            {v.name} <span className="dim">· {gb(v.freeBytes)}{v.allowed ? "" : " · can't be used as is (format)"}</span>
-          </button>
-          <button className="link" data-testid={`storage-image-${v.name}`} onClick={() => setImageOn(v)}>
-            {v.allowed ? "Or create an AW disk image on this drive" : "Create an AW disk image on this drive"}
-          </button>
-        </div>
+      {shown.map((v) => (
+        <button
+          key={v.path}
+          className={selected === v.path ? "primary" : "secondary"}
+          data-testid={`storage-volume-${v.name}`}
+          disabled={!v.allowed}
+          title={v.allowed ? undefined : "This drive needs APFS or Mac OS Extended format. You can create an AW disk image on it instead."}
+          onClick={() => void choose(v.path)}
+        >
+          {v.name} <span className="dim">· {gb(v.freeBytes)}{v.allowed ? "" : " · needs a disk image"}</span>
+        </button>
       ))}
-      {imageOn && (
-        <DiskImageForm
-          volume={imageOn}
-          onCancel={() => setImageOn(null)}
-          onCreated={(mountPoint) => {
-            setImageOn(null);
-            void loadVolumes();
-            void choose(mountPoint);
-          }}
-        />
+      {shown.length > 0 && (
+        <button className="secondary" data-testid="storage-image-open" onClick={() => setImageOpen(true)}>
+          Create an AW disk image...
+        </button>
       )}
       <button
         className="secondary"

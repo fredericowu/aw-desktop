@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { StorageModal, StoragePicker } from "../src/renderer/screens/Storage";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { StorageModal, StoragePicker, isSystemVolume } from "../src/renderer/screens/Storage";
 import type { ImageCreateResult } from "../src/shared/diskImage";
 import type { StorageInfo, WorkspaceInfo } from "../src/shared/types";
 
@@ -33,22 +35,77 @@ beforeEach(() => cleanup());
 afterEach(() => cleanup());
 
 describe("disk image option in the Storage picker", () => {
-  it("a non-APFS drive keeps its format message, stays unpickable, and offers the disk image", async () => {
+  it("a non-APFS drive is unpickable with a short hint; ONE disk-image action replaces the per-drive links", async () => {
     bridge();
     render(<StoragePicker slug={null} allowDefault onPick={() => undefined} />);
     const vol = await screen.findByTestId("storage-volume-Extreme SSD");
     expect((vol as HTMLButtonElement).disabled).toBe(true);
-    expect(vol.textContent).toMatch(/can't be used as is \(format\)/);
-    expect(screen.getByTestId("storage-image-Extreme SSD").textContent).toBe("Create an AW disk image on this drive");
-    // an APFS drive offers it too, as an explicit choice, while remaining directly pickable
+    expect(vol.textContent).toMatch(/needs a disk image/);
     expect((screen.getByTestId("storage-volume-SSD") as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.getByTestId("storage-image-SSD").textContent).toMatch(/Or create an AW disk image/);
+    expect(screen.queryByTestId("storage-image-Extreme SSD")).toBeNull();
+    expect(screen.queryByText(/Or create an AW disk image/)).toBeNull();
+    expect(screen.getAllByText("Create an AW disk image...")).toHaveLength(1);
+  });
+
+  it("hides Recovery and system volumes, and drops the action when no drive is left", async () => {
+    bridge({
+      storageVolumes: vi.fn(async () => [
+        { name: "Recovery", path: "/Volumes/Recovery", freeBytes: 1 * GIB, fsType: "apfs", allowed: true },
+        { name: "Preboot", path: "/Volumes/Preboot", freeBytes: 1 * GIB, fsType: "apfs", allowed: true },
+        { name: "SSD", path: "/Volumes/SSD", freeBytes: 900 * GIB, fsType: "apfs", allowed: true },
+      ]),
+    });
+    render(<StoragePicker slug={null} allowDefault onPick={() => undefined} />);
+    await screen.findByTestId("storage-volume-SSD");
+    expect(screen.queryByTestId("storage-volume-Recovery")).toBeNull();
+    expect(screen.queryByTestId("storage-volume-Preboot")).toBeNull();
+    expect(isSystemVolume("Macintosh HD")).toBe(false);
+    expect(isSystemVolume("Recovery")).toBe(true);
+    cleanup();
+    bridge({ storageVolumes: vi.fn(async () => [{ name: "Recovery", path: "/Volumes/Recovery", freeBytes: 1, fsType: "apfs", allowed: true }]) });
+    render(<StoragePicker slug={null} allowDefault onPick={() => undefined} />);
+    await screen.findByTestId("storage-browse");
+    expect(screen.queryByTestId("storage-image-open")).toBeNull();
+  });
+
+  it("opening the action swaps the list for the form: path field and Choose file location come first, a host-drive dropdown defaults to the first unusable drive, Back returns", async () => {
+    bridge();
+    render(<StoragePicker slug={null} allowDefault onPick={() => undefined} />);
+    fireEvent.click(await screen.findByTestId("storage-image-open"));
+    expect(screen.queryByTestId("storage-volume-SSD")).toBeNull();
+    const flow = screen.getByTestId("image-flow");
+    const order = [...flow.querySelectorAll("[data-testid]")].map((e) => e.getAttribute("data-testid"));
+    expect(order.indexOf("image-path")).toBeGreaterThan(-1);
+    expect(order.indexOf("image-path")).toBeLessThan(order.indexOf("image-browse"));
+    expect(order.indexOf("image-browse")).toBeLessThan(order.indexOf("image-create"));
+    expect((screen.getByTestId("image-host") as HTMLSelectElement).value).toBe("/Volumes/Extreme SSD");
+    expect((screen.getByTestId("image-path") as HTMLInputElement).value).toBe("/Volumes/Extreme SSD/aw-desktop/aw-disk.sparseimage");
+    fireEvent.change(screen.getByTestId("image-host"), { target: { value: "/Volumes/SSD" } });
+    expect((screen.getByTestId("image-path") as HTMLInputElement).value).toMatch(/^\/Volumes\/SSD\//);
+    fireEvent.click(screen.getByTestId("image-back"));
+    expect(screen.queryByTestId("image-form")).toBeNull();
+    expect(screen.getByTestId("storage-volume-SSD")).toBeTruthy();
+  });
+
+  it("in the Move storage dialog the form comes before the Move workspace button, and the dialog body scrolls", async () => {
+    bridge();
+    const scroll = vi.fn();
+    (Element.prototype as unknown as { scrollIntoView: unknown }).scrollIntoView = scroll;
+    render(<StorageModal ws={ws} onClose={() => undefined} onChanged={() => undefined} />);
+    fireEvent.click(await screen.findByTestId("storage-image-open"));
+    const browse = screen.getByTestId("image-browse");
+    const move = screen.getByTestId("storage-move");
+    expect(browse.compareDocumentPosition(move) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(scroll).toHaveBeenCalled();
+    const css = readFileSync(join(__dirname, "../src/renderer/styles.css"), "utf8");
+    expect(/\.modal \{[^}]*overflow-y: auto/.test(css)).toBe(true);
+    expect(/\.modal \{[^}]*max-height: calc\(100vh/.test(css)).toBe(true);
   });
 
   it("shows the form with defaults, the single-file and keep-connected notice, and the browse button fills the path", async () => {
     const b = bridge();
     render(<StoragePicker slug={null} allowDefault onPick={() => undefined} />);
-    fireEvent.click(await screen.findByTestId("storage-image-Extreme SSD"));
+    fireEvent.click(await screen.findByTestId("storage-image-open"));
     expect((screen.getByTestId("image-path") as HTMLInputElement).value).toBe("/Volumes/Extreme SSD/aw-desktop/aw-disk.sparseimage");
     expect((screen.getByTestId("image-size") as HTMLInputElement).value).toBe("200");
     expect((screen.getByTestId("image-volname") as HTMLInputElement).value).toBe("AW Disk");
@@ -62,7 +119,7 @@ describe("disk image option in the Storage picker", () => {
   it("validates live: size over the host free space, under the minimum, bad extension, bad name each block Create", async () => {
     const b = bridge();
     render(<StoragePicker slug={null} allowDefault onPick={() => undefined} />);
-    fireEvent.click(await screen.findByTestId("storage-image-Extreme SSD"));
+    fireEvent.click(await screen.findByTestId("storage-image-open"));
     const create = screen.getByTestId("image-create") as HTMLButtonElement;
     expect(create.disabled).toBe(false);
     fireEvent.change(screen.getByTestId("image-size"), { target: { value: "600" } });
@@ -86,7 +143,7 @@ describe("disk image option in the Storage picker", () => {
     const b = bridge();
     const picks: Array<[string | null, boolean]> = [];
     render(<StoragePicker slug="localmini1" allowDefault={false} onPick={(r, ok) => picks.push([r, ok])} />);
-    fireEvent.click(await screen.findByTestId("storage-image-Extreme SSD"));
+    fireEvent.click(await screen.findByTestId("storage-image-open"));
     fireEvent.change(screen.getByTestId("image-size"), { target: { value: "300" } });
     fireEvent.click(screen.getByTestId("image-create"));
     await screen.findByTestId("storage-check-ok");
@@ -101,7 +158,7 @@ describe("disk image option in the Storage picker", () => {
     const b = bridge({ storageImageCreate: vi.fn(async (): Promise<ImageCreateResult> => ({ ok: false, code: "path_exists", message: "A file already exists at that path. Choose a different file name." })) });
     const picks: Array<[string | null, boolean]> = [];
     render(<StoragePicker slug={null} allowDefault onPick={(r, ok) => picks.push([r, ok])} />);
-    fireEvent.click(await screen.findByTestId("storage-image-Extreme SSD"));
+    fireEvent.click(await screen.findByTestId("storage-image-open"));
     fireEvent.click(screen.getByTestId("image-create"));
     const err = await screen.findByTestId("image-error");
     expect(err.textContent).toMatch(/already exists/);
@@ -114,7 +171,7 @@ describe("disk image option in the Storage picker", () => {
   it("cancel closes the form without creating anything", async () => {
     const b = bridge();
     render(<StoragePicker slug={null} allowDefault onPick={() => undefined} />);
-    fireEvent.click(await screen.findByTestId("storage-image-Extreme SSD"));
+    fireEvent.click(await screen.findByTestId("storage-image-open"));
     fireEvent.click(screen.getByTestId("image-cancel"));
     expect(screen.queryByTestId("image-form")).toBeNull();
     expect(b.storageImageCreate).not.toHaveBeenCalled();
