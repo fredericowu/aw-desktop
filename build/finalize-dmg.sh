@@ -34,7 +34,7 @@ done
 gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "AW Desktop $TAG" --verify-tag --prerelease
 # Stage under the names in latest-mac.yml: files on disk contain a space
 # ("AW Desktop-..."), which GitHub would rewrite to "AW.Desktop-...".
-stage="$(mktemp -d)"
+stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
 for f in "$DIST"/*.dmg "$DIST"/*.zip "$DIST"/*.zip.blockmap "$DIST"/latest-mac.yml; do
   [ -e "$f" ] || continue
   b="$(basename "$f")"
