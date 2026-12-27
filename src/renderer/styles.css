@@ -220,6 +220,15 @@ button.secondary:disabled {
   cursor: not-allowed;
 }
 
+.row-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px 14px;
+  margin-top: 12px;
+}
+
 .workspace-row {
   display: flex;
   flex-direction: column;

@@ -365,6 +365,15 @@ function WorkspaceRow({
       Storage
     </button>
   );
+  // One left-aligned row under the primary button: spaced from it, wraps only when the width forces it.
+  const links = (stop || upgrade || storageBtn || remove) && (
+    <div className="row-links" data-testid={`links-${ws.name}`}>
+      {stop}
+      {upgrade}
+      {storageBtn}
+      {remove}
+    </div>
+  );
   const open = (
     <button className="secondary" onClick={() => window.aw.pickWorkspace(ws.name)}>
       {ws.display_name ?? ws.name}
@@ -377,10 +386,7 @@ function WorkspaceRow({
       <div className="workspace-row" data-testid={`here-${ws.name}`}>
         {open}
         <span className="dim">Runs on {thisDevice()}</span>
-        {stop}
-        {upgrade}
-        {storageBtn}
-        {remove}
+        {links}
       </div>
     );
   }
@@ -400,9 +406,7 @@ function WorkspaceRow({
         <button className="primary" onClick={onFinish}>
           Retry
         </button>
-        {upgrade}
-        {storageBtn}
-        {remove}
+        {links}
       </div>
     );
   }
@@ -413,9 +417,7 @@ function WorkspaceRow({
       <button className="primary" onClick={onFinish}>
         Start
       </button>
-      {upgrade}
-      {storageBtn}
-      {remove}
+      {links}
     </div>
   );
 }
