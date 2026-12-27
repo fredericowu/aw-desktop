@@ -25,7 +25,7 @@ import { createBannerView } from "./bannerView";
 import { RecoveryBanner } from "./recoveryBanner";
 import { LocalLimitReachedError } from "./localRegistry";
 import { MoveError } from "./storage";
-import type { ImageRequest } from "../shared/diskImage";
+import type { ImageOpResult, ImageRequest } from "../shared/diskImage";
 import { openIfCurrent, SessionScope, type SessionHandle, SetupSlot, scopedExclusive } from "./localBootstrap";
 import { advance, complete, fail, startProgress } from "../shared/bootstrapState";
 import { ENGINE_PREFLIGHT_COPY, UPGRADE_COPY, reclaimedCopy } from "../shared/errorCopy";
@@ -953,6 +953,55 @@ function registerIpcHandlers(): void {
         for (const w of affected) if (local.registry.get(w)) liveAuthWindow()?.webContents.send("aw:workspace-status", local_row(w));
       }
     });
+  });
+  ipcMain.handle("aw:storageImageStats", async (_e, id: string) => {
+    const ws = local.registry.get(id);
+    if (!ws || ws.sub !== currentSub()) return null;
+    try {
+      return await local.storageImageStats(id);
+    } catch (err) {
+      void logFailure("storage_image_stats", err);
+      return null;
+    }
+  });
+  ipcMain.handle("aw:storageImageResize", async (_e, id: string, sizeGb: number, confirmShrink: boolean): Promise<ImageOpResult> => {
+    if (!currentToken) return { ok: false, code: "session_lost", message: "Sign in again to continue." };
+    const res = await scopedExclusive<ImageOpResult>(setupSlot, sessionScope, { ok: false, code: "bootstrap_running", message: BUSY_MESSAGE }, async () => {
+      const ws = local.registry.get(id);
+      if (!ws || ws.sub !== currentSub()) return { ok: false, code: "unknown_workspace", message: "Unknown workspace." };
+      const affected = local.workspacesOnImage(id);
+      try {
+        for (const w of affected) {
+          const row = local.registry.get(w);
+          if (row && shellLocalPort === row.uiPort) {
+            shellWindow?.close();
+            shellWindow = null;
+            shellLocalPort = null;
+          }
+        }
+        return await local.resizeStorageImage(id, Number(sizeGb), confirmShrink === true);
+      } catch (err) {
+        void logFailure("storage_image_resize", err);
+        return { ok: false, code: "resize_failed", message: "The disk image could not be resized. Nothing was lost; open the workspace again to mount it." };
+      } finally {
+        for (const w of affected) if (local.registry.get(w)) liveAuthWindow()?.webContents.send("aw:workspace-status", local_row(w));
+      }
+    });
+    return res;
+  });
+  ipcMain.handle("aw:storageImageRename", async (_e, id: string, name: string): Promise<ImageOpResult> => {
+    if (!currentToken) return { ok: false, code: "session_lost", message: "Sign in again to continue." };
+    const res = await scopedExclusive<ImageOpResult>(setupSlot, sessionScope, { ok: false, code: "bootstrap_running", message: BUSY_MESSAGE }, async () => {
+      const ws = local.registry.get(id);
+      if (!ws || ws.sub !== currentSub()) return { ok: false, code: "unknown_workspace", message: "Unknown workspace." };
+      try {
+        return await local.renameStorageImage(id, String(name));
+      } catch (err) {
+        void logFailure("storage_image_rename", err);
+        return { ok: false, code: "rename_failed", message: "The disk image could not be renamed." };
+      }
+    });
+    return res;
   });
   ipcMain.handle("aw:storageDeletePrevious", async (_e, id: string): Promise<ApiResult<{ removed: number }>> => {
     const ws = local.registry.get(id);

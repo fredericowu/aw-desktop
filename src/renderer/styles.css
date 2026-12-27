@@ -110,6 +110,12 @@ button.primary {
   cursor: pointer;
 }
 
+/* Secondary text inside the amber primary button (e.g. "· 199 GB free"): the dim grey is unreadable on amber. */
+button.primary .dim {
+  color: #1a1203;
+  opacity: 0.8;
+}
+
 button.primary:disabled {
   opacity: 0.5;
   cursor: default;

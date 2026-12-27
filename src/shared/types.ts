@@ -1,4 +1,4 @@
-import type { ImageCreateResult, ImageRequest } from "./diskImage";
+import type { ImageCreateResult, ImageOpResult, ImageRequest, ImageStats } from "./diskImage";
 import type { PreflightResult } from "./preflight";
 import type { FailureCode } from "./errorCopy";
 export interface AwUser {
@@ -127,6 +127,12 @@ export interface AwBridge {
   storageChooseImagePath?(defaultPath: string): Promise<string | null>;
   /** Stop the workspaces on this workspace's disk image, then eject it. */
   storageEject?(slug: string): Promise<ApiResult<null>>;
+  /** Cap, stored bytes and shrink floor of the workspace's disk image (null = not on a mounted image). */
+  storageImageStats?(slug: string): Promise<ImageStats | null>;
+  /** Resize the workspace's disk image. Stops the workspaces on it first, never forces. A shrink needs `confirmShrink`. */
+  storageImageResize?(slug: string, sizeGb: number, confirmShrink: boolean): Promise<ImageOpResult>;
+  /** Rename the volume of the workspace's mounted disk image (nothing on it running). */
+  storageImageRename?(slug: string, name: string): Promise<ImageOpResult>;
   onStorageProgress?(cb: (p: StorageProgress) => void): () => void;
   /** Start (or resume / retry) an existing local workspace and open it. Never creates one. */
   finishLocalSetup(slug: string): Promise<ApiResult<null>>;
@@ -159,7 +165,7 @@ export interface StorageInfo {
   previous: { paths: string[]; at: string } | null;
   defaultFreeBytes: number | null;
   /** Present when the workspace lives on an APFS disk image. */
-  image?: { path: string; mounted: boolean } | null;
+  image?: { path: string; mounted: boolean; volname?: string } | null;
 }
 export interface StorageVolume {
   name: string;
@@ -167,6 +173,8 @@ export interface StorageVolume {
   freeBytes: number | null;
   fsType: string | null;
   allowed: boolean;
+  /** Set when the volume is an AW disk image: the name of the drive that holds the image file. */
+  image?: { hostName: string };
 }
 export type StorageCheck = { ok: true; freeBytes: number | null; fsType: string | null; neededBytes: number } | { ok: false; code: string; message: string };
 export interface StorageProgress {
