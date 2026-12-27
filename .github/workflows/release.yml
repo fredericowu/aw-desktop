@@ -15,6 +15,18 @@ on:
         description: "Release even if scripts/ui-ref or scripts/core-ref is behind upstream"
         type: boolean
         default: false
+      tag:
+        description: "Release an EXISTING tag (e.g. v0.1.43) instead of the dispatched ref. Must equal v<package.json version>. A release that does not exist yet is created as a prerelease; an existing one keeps its state."
+        type: string
+        default: ""
+      mac_runner:
+        description: "Runner for the macOS job. Default: repo variable MAC_RUNNER, else macos-15."
+        type: choice
+        options:
+          - ""
+          - macos-15
+          - mac-mini
+        default: ""
 
 concurrency:
   group: aw-desktop-release
@@ -34,6 +46,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: Check UI and core pins are current
         env:
           ALLOW_STALE_PINS: ${{ inputs.allow_stale_pins == true || vars.ALLOW_STALE_PINS == 'true' }}
@@ -41,9 +55,14 @@ jobs:
 
   release-macos:
     needs: check-pins
-    runs-on: macos-15
+    # macos-15 (GitHub-hosted, fresh VM) unless the dispatch input or the MAC_RUNNER repo variable
+    # says "mac-mini": then the persistent self-hosted runner. Use it when the hosted macOS queue is
+    # stuck. The self-hosted runner is NOT a fresh VM: every keychain/temp artefact below is
+    # uniquely named and removed by the `if: always()` cleanup step.
+    runs-on: ${{ (inputs.mac_runner || vars.MAC_RUNNER) == 'mac-mini' && fromJSON('["self-hosted","macOS","ARM64","mac-mini"]') || 'macos-15' }}
     timeout-minutes: 40
     env:
+      RELEASE_TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
       ASC_KEY_CONTENT_B64: ${{ secrets.ASC_KEY_CONTENT_B64 }}
@@ -68,6 +87,15 @@ jobs:
       CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.CSC_LINK != '' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Record keychain state (persistent runners)
+        # Snapshot the user keychain search list so cleanup can restore it exactly. A unique keychain
+        # name per run+attempt keeps concurrent/failed earlier runs from colliding.
+        run: |
+          security list-keychains -d user | tr -d '"' | sed 's/^ *//' > "$RUNNER_TEMP/keychains.orig"
+          echo "AWINPUT_KC=$RUNNER_TEMP/awinput-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
         with:
@@ -146,7 +174,7 @@ jobs:
         # unsigned build ships no helper and the Permissions panel shows Unknown.
         if: env.CSC_LINK_RAW != ''
         run: |
-          kc="$RUNNER_TEMP/awinput.keychain-db"
+          kc="$AWINPUT_KC"
           kcpw="$(openssl rand -hex 16)"
           security create-keychain -p "$kcpw" "$kc"
           security set-keychain-settings -lut 3600 "$kc"
@@ -157,7 +185,7 @@ jobs:
           identity="$(security find-identity -v -p codesigning "$kc" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
           test -n "$identity"
           bash build/build-awinput.sh resources/awinput "$identity"
-          security delete-keychain "$kc"
+          # Keychain deletion + search-list restore happen in the always() cleanup step.
 
       - name: Build AWInput (ad-hoc, unsigned build only)
         # No cert: still bundle a helper so electron-builder finds it. It can never hold a persistent grant.
@@ -187,14 +215,36 @@ jobs:
         # electron-builder signs the DMG (dmg.sign) but only the .app is
         # notarized by afterSign; the DMG container is notarized + stapled
         # here, verified, then every mac asset is uploaded to the Release.
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: bash build/finalize-dmg.sh "${GITHUB_REF_NAME}"
+        if: env.RELEASE_TAG != ''
+        run: bash build/finalize-dmg.sh "$RELEASE_TAG"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: aw-desktop-mac-${{ env.CSC_LINK != '' && 'signed' || 'unsigned' }}
           path: dist/*.dmg
+
+      - name: Cleanup signing material and keychains
+        # Runs on success, failure and cancel. Removes every keychain this run created (ours and
+        # electron-builder's temp one: anything in the search list that was not there at start),
+        # restores the original search list, and deletes the decoded cert/key. Never touches the
+        # login keychain.
+        if: always()
+        run: |
+          set +e
+          orig="$RUNNER_TEMP/keychains.orig"
+          if [ -f "$orig" ]; then
+            security list-keychains -d user | tr -d '"' | sed 's/^ *//' | while read -r k; do
+              [ -n "$k" ] || continue
+              grep -qxF "$k" "$orig" || security delete-keychain "$k"
+            done
+            # shellcheck disable=SC2046
+            security list-keychains -d user -s $(tr '\n' ' ' < "$orig")
+          fi
+          [ -n "$AWINPUT_KC" ] && security delete-keychain "$AWINPUT_KC" 2>/dev/null
+          rm -rf "$RUNNER_TEMP/csc" "$RUNNER_TEMP/asc" "$RUNNER_TEMP/keychains.orig"
+          security list-keychains -d user
+          exit 0
 
   release-windows:
     # Serialized after macOS so both jobs don't race creating the same
@@ -208,6 +258,8 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: actions/setup-node@v4
         with:
@@ -227,6 +279,15 @@ jobs:
         # Pinned and sha256-verified in scripts/engine-ref; fails the job on any mismatch.
         shell: pwsh
         run: ./scripts/fetch-engine.ps1
+
+      - name: Require tag == v<package.json version>
+        # electron-builder --publish always targets the release named after package.json's version, not
+        # inputs.tag: refuse a dispatch whose tag would publish to a different release than macOS used.
+        if: inputs.tag != ''
+        shell: bash
+        run: |
+          v="v$(node -p "require('./package.json').version")"
+          [ "$v" = "${{ inputs.tag }}" ] || { echo "tag ${{ inputs.tag }} != $v" >&2; exit 1; }
 
       - name: Build
         run: npm run build
