@@ -157,9 +157,10 @@ describe("createAndMountImage (injected hdiutil, throwaway dirs)", () => {
       if (args[0] === "create") return writeFileSync(args[args.length - 1]!, "x"), ok();
       return ok(ATTACH);
     };
-    const r = await createAndMountImage({ path, sizeGb: 200, volname: "AW Disk" }, deps(run));
+    // A name no real drive uses: the volume-name check looks at the host /Volumes, where a dev or CI Mac may already have "AW Disk" mounted.
+    const r = await createAndMountImage({ path, sizeGb: 200, volname: "AWTestVol-7f3a91" }, deps(run));
     expect(r).toEqual({ ok: true, mountPoint: "/Volumes/AW Disk & Co", imagePath: path });
-    expect(calls[0]).toEqual(["create", "-type", "SPARSE", "-fs", "APFS", "-size", "200g", "-volname", "AW Disk", path]);
+    expect(calls[0]).toEqual(["create", "-type", "SPARSE", "-fs", "APFS", "-size", "200g", "-volname", "AWTestVol-7f3a91", path]);
     expect(calls[1]).toEqual(["attach", "-noverify", "-noautoopen", "-plist", path]);
   });
 
