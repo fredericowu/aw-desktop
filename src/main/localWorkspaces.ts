@@ -557,6 +557,8 @@ export class LocalWorkspaces {
         const st = row?.storage;
         if (!st) continue;
         const next: WorkspaceStorage = { ...st, root: swap(st.root), awd: swap(st.awd), data: swap(st.data), image: st.image ? { ...st.image, mountPoint: newMp } : st.image };
+        // Recorded before the first link is touched, so a failure half way through this member is rolled back too.
+        done.push({ id: w, before: st });
         const paths = this.storagePaths(w);
         for (const [link, real] of [[paths.defaultAwd, next.awd], [paths.defaultData, next.data]] as const) {
           try {
@@ -567,7 +569,6 @@ export class LocalWorkspaces {
           symlinkSync(real, link);
         }
         this.registry.setStorage(w, next, row.previousStorage);
-        done.push({ id: w, before: st });
       }
     } catch (err) {
       for (const d of done.reverse()) {

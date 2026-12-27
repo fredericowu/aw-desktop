@@ -9,7 +9,7 @@ import { LocalWorkspaces, hostProbes } from "../src/main/localWorkspaces";
 import { LocalRegistry, fileStore } from "../src/main/localRegistry";
 import { LocalRuntime } from "../src/main/localRuntime";
 import { storageLayout } from "../src/main/storage";
-import { hostHdiutil } from "../src/main/diskImage";
+import { hostDiskutil, hostHdiutil } from "../src/main/diskImage";
 
 // Throwaway roots only: nothing here touches ~/.awd or ~/aw-workspaces.
 const dirs: string[] = [];
@@ -167,6 +167,36 @@ describe("LocalWorkspaces on an APFS disk image (card 4425bf3b; hdiutil mocked, 
     await lw.ensureStorageImage(registry.get(a.id)!.storage);
     expect(hd.map((c) => c[0])).toEqual(["info", "attach"]);
     expect(existsSync(markerDir)).toBe(true);
+  });
+
+  it("rename: a failure while updating a workspace puts its links, the registry and the volume name back", async () => {
+    const { lw, registry, cfg, a } = await setup();
+    const hostDrive = mk("img-host-");
+    const mount = mk("img-mount-");
+    const imagePath = join(hostDrive, "aw-disk.sparseimage");
+    writeFileSync(imagePath, "x");
+    vi.spyOn(hostHdiutil, "run").mockImplementation(async (args) => {
+      if (args[0] === "info") return { code: 0, stdout: infoFor(imagePath, mount), stderr: "" };
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    });
+    await lw.moveStorage(a.id, mount, "key", () => undefined);
+    const before = registry.get(a.id)!.storage!;
+    const linkBefore = require("node:fs").readlinkSync(join(cfg.dataRoot, a.id));
+    const renames: string[][] = [];
+    vi.spyOn(hostDiskutil, "run").mockImplementation(async (args) => (renames.push(args), { code: 0, stdout: "", stderr: "" }));
+    const realSet = registry.setStorage.bind(registry);
+    let calls = 0;
+    vi.spyOn(registry, "setStorage").mockImplementation((...args) => {
+      if (++calls === 1) throw Object.assign(new Error("boom"), { code: "EACCES" });
+      return realSet(...args);
+    });
+    const r = await lw.renameStorageImage(a.id, "Renamed Zz");
+    expect(r).toMatchObject({ ok: false, code: "rename_failed" });
+    // both data links are back on the old mount, the registry still has the old paths, the volume was renamed back
+    expect(require("node:fs").readlinkSync(join(cfg.dataRoot, a.id))).toBe(linkBefore);
+    expect(require("node:fs").readlinkSync(join(cfg.homesRoot, a.id))).toBe(before.awd);
+    expect(registry.get(a.id)!.storage).toEqual(before);
+    expect(renames.map((c) => c[2])).toEqual(["Renamed Zz", require("node:path").basename(mount)]);
   });
 
   it("host drive unplugged: start is refused with storage_unavailable naming the drive, before any engine call", async () => {
