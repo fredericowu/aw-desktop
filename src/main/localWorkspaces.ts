@@ -2,7 +2,7 @@
 // Wires LocalRegistry + LocalRuntime + FrontServer together. No aw-remote-host.
 import { app } from "electron";
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, statfsSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, statfsSync, writeFileSync, mkdirSync, symlinkSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { API_BASE } from "./config";
@@ -14,8 +14,8 @@ import {
   STORAGE_DIR, StorageUnavailableError, assertStorageReady, checkTarget, isAllowedFs, deletePreviousCopies, moveWorkspaceStorage, parseDfVolume, parseDiskutilFsType, prepareFreshStorage,
   type MovePhase, type StoragePaths, type TargetProbes, type TargetResult, type WorkspaceStorage,
 } from "./storage";
-import { ImageUnavailableError, createAndMountImage, detachImage, ensureImageMounted, hostHdiutil, imageContaining } from "./diskImage";
-import { validateImageRequest, type ImageCreateResult, type ImageRequest } from "../shared/diskImage";
+import { ImageUnavailableError, attachedImages, createAndMountImage, detachImage, ensureImageMounted, hostDiskutil, hostHdiutil, hostImageFs, imageContaining, imageStats, renameImageVolume, resizeImage } from "./diskImage";
+import { IMAGE_EXT, validateImageRequest, type ImageCreateResult, type ImageOpResult, type ImageRequest, type ImageStats } from "../shared/diskImage";
 import { platformFor, type EnginePlatform } from "./enginePlatform";
 import type { BootstrapStepId, WorkspaceInfo } from "../shared/types";
 import { LOCAL_PLACEMENT } from "../shared/workspaces";
@@ -427,7 +427,7 @@ export class LocalWorkspaces {
   }
 
   /** What the Storage dialog shows for one workspace. */
-  storageInfo(id: string): { supported: boolean; location: "default" | "external"; root: string | null; available: boolean; reason: string | null; previous: { paths: string[]; at: string } | null; defaultFreeBytes: number | null; image: { path: string; mounted: boolean } | null } {
+  storageInfo(id: string): { supported: boolean; location: "default" | "external"; root: string | null; available: boolean; reason: string | null; previous: { paths: string[]; at: string } | null; defaultFreeBytes: number | null; image: { path: string; mounted: boolean; volname: string } | null } {
     const ws = this.registry.get(id);
     if (!ws) throw new Error(`unknown local workspace ${id}`);
     let available = true;
@@ -446,7 +446,7 @@ export class LocalWorkspaces {
       reason,
       previous: ws.previousStorage ?? null,
       defaultFreeBytes: hostProbes.freeBytes(homedir()),
-      image: ws.storage?.image ? { path: ws.storage.image.path, mounted: existsSync(ws.storage.root) } : null,
+      image: ws.storage?.image ? { path: ws.storage.image.path, mounted: existsSync(ws.storage.root), volname: basename(ws.storage.image.mountPoint) } : null,
     };
   }
 
@@ -515,6 +515,96 @@ export class LocalWorkspaces {
     return detachImage(img.mountPoint, hostHdiutil.run);
   }
 
+  /** Cap, stored bytes and shrink floor of the disk image behind `id`'s workspace; null when it is not on a mounted image. */
+  async storageImageStats(id: string): Promise<ImageStats | null> {
+    const img = this.registry.get(id)?.storage?.image;
+    if (!img || !existsSync(img.mountPoint)) return null;
+    return imageStats(img, { run: hostHdiutil.run, fs: hostImageFs });
+  }
+
+  /** Resize the disk image behind `id`. Stops every workspace on it first, never forces. */
+  async resizeStorageImage(id: string, newGb: number, confirmShrink: boolean): Promise<ImageOpResult> {
+    const img = this.registry.get(id)?.storage?.image;
+    if (!img) return { ok: false, code: "no_image", message: "This workspace is not on a disk image." };
+    if (!this.storageSupported()) return { ok: false, code: "unsupported_platform", message: "Disk images are only available on a Mac." };
+    if (!existsSync(img.mountPoint)) return { ok: false, code: "not_mounted", message: "The disk image is not mounted. Open the workspace to mount it, then try again." };
+    return resizeImage(img, newGb, confirmShrink === true, { run: hostHdiutil.run, fs: hostImageFs }, async () => {
+      for (const w of this.workspacesOnImage(id)) await this.stop(w);
+    });
+  }
+
+  /**
+   * Rename the volume of the disk image behind `id` (mounted, nothing on it running). The mount point changes, so the two
+   * data links and every recorded path of the workspaces on the image are rewritten; any failure puts the old name back.
+   */
+  async renameStorageImage(id: string, newName: string): Promise<ImageOpResult> {
+    const img = this.registry.get(id)?.storage?.image;
+    if (!img) return { ok: false, code: "no_image", message: "This workspace is not on a disk image." };
+    if (!this.storageSupported()) return { ok: false, code: "unsupported_platform", message: "Disk images are only available on a Mac." };
+    if (!existsSync(img.mountPoint)) return { ok: false, code: "not_mounted", message: "The disk image is not mounted. Open the workspace to mount it, then try again." };
+    const members = this.workspacesOnImage(id);
+    if (members.some((w) => this.running.has(w))) return { ok: false, code: "running", message: "A workspace on this disk image is running. Stop it first, then rename." };
+    const oldMp = img.mountPoint;
+    const r = await renameImageVolume(oldMp, newName, hostDiskutil.run);
+    if (!r.ok) return r;
+    // diskutil may report /Volumes/<name>; the registry keeps the realpath the image reported at attach time.
+    const newMp = existsSync(r.mountPoint) ? realpathSync(r.mountPoint) : r.mountPoint;
+    const swap = (p: string): string => (p === oldMp ? newMp : p.startsWith(`${oldMp}/`) ? newMp + p.slice(oldMp.length) : p);
+    const done: Array<{ id: string; before: WorkspaceStorage }> = [];
+    try {
+      for (const w of members) {
+        const row = this.registry.get(w);
+        const st = row?.storage;
+        if (!st) continue;
+        const next: WorkspaceStorage = { ...st, root: swap(st.root), awd: swap(st.awd), data: swap(st.data), image: st.image ? { ...st.image, mountPoint: newMp } : st.image };
+        const paths = this.storagePaths(w);
+        for (const [link, real] of [[paths.defaultAwd, next.awd], [paths.defaultData, next.data]] as const) {
+          try {
+            unlinkSync(link);
+          } catch {
+            // missing link: recreated below
+          }
+          symlinkSync(real, link);
+        }
+        this.registry.setStorage(w, next, row.previousStorage);
+        done.push({ id: w, before: st });
+      }
+    } catch (err) {
+      for (const d of done.reverse()) {
+        const paths = this.storagePaths(d.id);
+        for (const [link, real] of [[paths.defaultAwd, d.before.awd], [paths.defaultData, d.before.data]] as const) {
+          try {
+            unlinkSync(link);
+          } catch {
+            // already gone
+          }
+          try {
+            symlinkSync(real, link);
+          } catch {
+            // best effort
+          }
+        }
+        this.registry.setStorage(d.id, d.before, this.registry.get(d.id)?.previousStorage);
+      }
+      await renameImageVolume(newMp, basename(oldMp), hostDiskutil.run, () => false);
+      return { ok: false, code: "rename_failed", message: `The disk image was renamed back because its links could not be updated (${(err as NodeJS.ErrnoException).code ?? "error"}).` };
+    }
+    return { ok: true };
+  }
+
+  /** The AW disk image a mounted volume belongs to, for the picker label: its host drive. */
+  private async imageLabels(): Promise<Map<string, { hostName: string }>> {
+    const out = new Map<string, { hostName: string }>();
+    const known = new Set(this.registry.list().map((w) => w.storage?.image?.path).filter((p): p is string => !!p));
+    for (const a of await attachedImages(hostHdiutil.run)) {
+      if (!a.mountPoint || !a.path.toLowerCase().endsWith(IMAGE_EXT)) continue;
+      if (!known.has(a.path) && basename(dirname(a.path)) !== STORAGE_DIR) continue;
+      const host = /^\/Volumes\/([^/]+)/.exec(a.path);
+      out.set(a.mountPoint, { hostName: host ? host[1]! : "this Mac" });
+    }
+    return out;
+  }
+
   /** Dry-run of the destination checks (what the picker shows before the owner confirms). */
   async checkStorageTarget(id: string | null, root: string): Promise<TargetResult> {
     const ws = id ? this.registry.get(id) : undefined;
@@ -532,7 +622,7 @@ export class LocalWorkspaces {
   }
 
   /** Mounted volumes under /Volumes with free space and whether they can hold a workspace. */
-  async storageVolumes(): Promise<Array<{ name: string; path: string; freeBytes: number | null; fsType: string | null; allowed: boolean }>> {
+  async storageVolumes(): Promise<Array<{ name: string; path: string; freeBytes: number | null; fsType: string | null; allowed: boolean; image?: { hostName: string } }>> {
     if (!this.storageSupported()) return [];
     let names: string[] = [];
     try {
@@ -540,11 +630,18 @@ export class LocalWorkspaces {
     } catch {
       return [];
     }
+    const labels = await this.imageLabels();
     const out = [];
     for (const name of names) {
       const path = join("/Volumes", name);
       const fsType = await hostProbes.fsType(path);
-      out.push({ name, path, freeBytes: hostProbes.freeBytes(path), fsType, allowed: isAllowedFs(fsType) });
+      let image: { hostName: string } | undefined;
+      try {
+        image = labels.get(realpathSync(path)) ?? labels.get(path);
+      } catch {
+        image = labels.get(path);
+      }
+      out.push({ name, path, freeBytes: hostProbes.freeBytes(path), fsType, allowed: isAllowedFs(fsType), ...(image ? { image } : {}) });
     }
     return out;
   }

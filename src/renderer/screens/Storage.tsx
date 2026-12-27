@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { IMAGE_MAX_GB, IMAGE_MIN_GB, defaultImageRequest, validateImageRequest } from "../../shared/diskImage";
+import { IMAGE_MAX_GB, IMAGE_MIN_GB, defaultImageRequest, planResize, validateImageRequest, validateVolname, type ImageStats } from "../../shared/diskImage";
 import type { StorageCheck, StorageInfo, StorageProgress, StorageVolume, WorkspaceInfo } from "../../shared/types";
 
+const gbUsed = (b: number): string => `${Math.ceil(b / 1024 ** 3)} GB`;
 const gb = (b: number | null): string => (b === null ? "unknown" : `${Math.max(0, Math.floor(b / 1024 ** 3))} GB free`);
 
 export const PHASE_COPY: Record<StorageProgress["phase"], string> = {
@@ -103,9 +104,10 @@ export function DiskImageForm({ volume, onCreated, onCancel }: { volume: Storage
         <input data-testid="image-size" inputMode="numeric" value={size} disabled={busy} onChange={(e) => setSize(e.target.value)} />
       </label>
       <label>
-        Volume name
-        <input data-testid="image-volname" value={volname} disabled={busy} onChange={(e) => setVolname(e.target.value)} />
+        Name / label
+        <input data-testid="image-volname" value={volname} disabled={busy} maxLength={27} onChange={(e) => setVolname(e.target.value)} />
       </label>
+      <span className="dim">This is how the disk image shows up in Finder and in the drive list. You can rename it later.</span>
       {problem && <span className="dim" data-testid="image-problem">{problem}</span>}
       {error && <span className="error" role="alert" data-testid="image-error">{error}</span>}
       {busy && <span className="dim" data-testid="image-busy">Creating the disk image...</span>}
@@ -189,7 +191,7 @@ export function StoragePicker({
           title={v.allowed ? undefined : "This drive needs APFS or Mac OS Extended format. You can create an AW disk image on it instead."}
           onClick={() => void choose(v.path)}
         >
-          {v.name} <span className="dim">· {gb(v.freeBytes)}{v.allowed ? "" : " · needs a disk image"}</span>
+          {v.name} <span className="dim">· {v.image ? `image on ${v.image.hostName} · ` : ""}{gb(v.freeBytes)}{v.allowed ? "" : " · needs a disk image"}</span>
         </button>
       ))}
       {shown.length > 0 && (
@@ -219,6 +221,106 @@ export function StoragePicker({
           This location can hold the workspace ({gb(check.freeBytes)}).
         </span>
       )}
+    </div>
+  );
+}
+
+/** Rename and resize the AW disk image a workspace lives on. Only shown while the image is mounted. */
+export function ImageManager({ slug, volname, onChanged }: { slug: string; volname: string; onChanged: () => void }) {
+  const [stats, setStats] = useState<ImageStats | null | undefined>(undefined);
+  const [name, setName] = useState(volname);
+  const [size, setSize] = useState("");
+  const [confirmShrink, setConfirmShrink] = useState(false);
+  const [busy, setBusy] = useState<"rename" | "resize" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+
+  const load = () =>
+    void window.aw.storageImageStats?.(slug).then((s) => {
+      setStats(s);
+      if (s) setSize(String(s.capGb));
+    });
+  useEffect(load, [slug]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => setName(volname), [volname]);
+
+  const nameProblem = name === volname ? null : validateVolname(name);
+  const newGb = size.trim() === "" ? NaN : Number(size);
+  const shrinking = !!stats && Number.isInteger(newGb) && newGb < stats.capGb;
+  const sizeProblem = (() => {
+    if (!stats || !Number.isInteger(newGb) || newGb === stats.capGb) return null;
+    if (shrinking) {
+      if (newGb < stats.minGb) return `The image holds ${gbUsed(stats.usedBytes)}. It cannot be made smaller than ${stats.minGb} GB.`;
+      return null;
+    }
+    const p = planResize(newGb, { limits: { minBytes: 0, capBytes: stats.capGb * 1024 ** 3, maxBytes: stats.maxGb * 1024 ** 3 }, usedBytes: stats.usedBytes, fileBytes: stats.fileBytes, hostFreeBytes: null }, false);
+    return p.ok ? null : p.message;
+  })();
+
+  async function rename() {
+    if (busy || nameProblem || name === volname) return;
+    setBusy("rename");
+    setError(null);
+    setDone(null);
+    const r = (await window.aw.storageImageRename?.(slug, name)) ?? { ok: false as const, code: "unsupported", message: "Renaming is not available in this version." };
+    setBusy(null);
+    if (r.ok) {
+      setDone(`The disk image is now called “${name}”.`);
+      onChanged();
+    } else setError(r.message);
+  }
+
+  async function resize() {
+    if (busy || sizeProblem || !stats || !Number.isInteger(newGb) || newGb === stats.capGb) return;
+    if (shrinking && !confirmShrink) return setConfirmShrink(true);
+    setBusy("resize");
+    setError(null);
+    setDone(null);
+    const r = (await window.aw.storageImageResize?.(slug, newGb, shrinking)) ?? { ok: false as const, code: "unsupported", message: "Resizing is not available in this version." };
+    setBusy(null);
+    setConfirmShrink(false);
+    if (r.ok) setDone(`The disk image now has a ${newGb} GB cap. The workspaces on it were stopped; open a workspace to start it again.`);
+    else setError(r.message);
+    onChanged();
+    load();
+  }
+
+  if (stats === undefined) return null;
+  return (
+    <div className="image-manager" data-testid="image-manager">
+      <strong>AW disk image</strong>
+      <label>
+        Name / label
+        <input data-testid="image-rename-input" value={name} maxLength={27} disabled={!!busy} onChange={(e) => setName(e.target.value)} />
+      </label>
+      {nameProblem && <span className="dim" data-testid="image-rename-problem">{nameProblem}</span>}
+      <button className="secondary" data-testid="image-rename" disabled={!!busy || !!nameProblem || name === volname} onClick={() => void rename()}>
+        {busy === "rename" ? "Renaming..." : "Rename"}
+      </button>
+      {stats ? (
+        <>
+          <span className="dim" data-testid="image-stats">
+            Size cap {stats.capGb} GB · {gbUsed(stats.usedBytes)} used · can shrink to {stats.minGb} GB
+          </span>
+          <label>
+            New size cap (GB)
+            <input data-testid="image-resize-input" inputMode="numeric" value={size} disabled={!!busy} onChange={(e) => { setSize(e.target.value); setConfirmShrink(false); }} />
+          </label>
+          {sizeProblem && <span className="dim" data-testid="image-resize-problem">{sizeProblem}</span>}
+          {confirmShrink && (
+            <span className="dim" data-testid="image-shrink-confirm-text">
+              Shrinking keeps your data but rewrites the image, which can take a while. The workspaces on it stop first. Press Shrink again to confirm.
+            </span>
+          )}
+          <button className="secondary" data-testid="image-resize" disabled={!!busy || !!sizeProblem || !Number.isInteger(newGb) || newGb === stats.capGb} onClick={() => void resize()}>
+            {busy === "resize" ? "Resizing..." : shrinking ? (confirmShrink ? "Confirm shrink" : "Shrink") : "Resize this AW disk image"}
+          </button>
+          <span className="dim">Resizing stops every workspace on this image first. It never forces the image to eject.</span>
+        </>
+      ) : (
+        <span className="dim">The size of this disk image could not be read.</span>
+      )}
+      {error && <span className="error" role="alert" data-testid="image-manager-error">{error}</span>}
+      {done && <span className="dim" data-testid="image-manager-done">{done}</span>}
     </div>
   );
 }
@@ -307,6 +409,7 @@ export function StorageModal({ ws, onClose, onChanged }: { ws: WorkspaceInfo; on
                 Disk image: {info.image.path} ({info.image.mounted ? "mounted" : "not mounted"})
               </span>
             )}
+            {info.image?.mounted && !busy && <ImageManager slug={ws.name} volname={info.image.volname ?? ""} onChanged={() => { onChanged(); reload(); }} />}
             {info.image?.mounted && !busy && (
               <button className="link" data-testid="storage-eject" onClick={() => void eject()}>
                 Eject the disk image
