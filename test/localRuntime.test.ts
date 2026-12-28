@@ -93,6 +93,7 @@ describe("machineStart stale sockets", () => {
 });
 
 describe("symlinked workspace folders (Move storage to the AW Disk)", () => {
+  let fakeNow = 0;
   const conf = "/Users/u/Library/Application Support/aw/local/localaaa/home/.config/containers/podman/machine/libkrun/aw-localaaa.json";
   const mounts = (src: string) => JSON.stringify({ Mounts: [{ Source: src, Tag: "t", Target: "/Users/u/aw-workspaces/localaaa", Type: "virtiofs" }] });
   const mkFs = (files: Record<string, string>): FsOps => ({ mkdirp() {}, writeFile: (p, d) => void (files[p] = d), readFile: (p) => files[p] ?? null, isEmptyDir: () => true, rename() {}, listDir: () => [], exists: () => false, rmrf() {} });
@@ -119,14 +120,16 @@ describe("symlinked workspace folders (Move storage to the AW Disk)", () => {
     const ps = "  501 /app/krunkit --device virtio-blk,path=/h/aw-localaaa-arm64.raw\n  502 /app/gvproxy -listen-vfkit unixgram:///tmp/aw-localaaa/podman/g.sock\n  503 /app/krunkit --device virtio-blk,path=/h/aw-localbbb-arm64.raw\n";
     const rt = new LocalRuntime({ ...cfg, tmpRoot: "/tmp" }, {
       fs: mkFs({}),
-      kill: (pid) => void killed.push(pid),
+      sleep: async () => void (fakeNow += 1000),
+      now: () => fakeNow,
+      kill: (pid, sig) => void killed.push(sig === "SIGKILL" ? pid : -pid),
       run: async (cmd, args) => {
         if (cmd === "/bin/ps") return ok(ps);
         return args[0] === "machine" && args[1] === "start" ? { code: 1, stdout: "", stderr: "timed out" } : ok();
       },
     });
     await expect(rt.machineStart("localaaa")).rejects.toThrow();
-    expect(killed.sort()).toEqual([501, 502]); // never localbbb's
+    expect(killed.sort()).toEqual([-502, -501, 501, 502].sort()); // never localbbb's
   });
 
   it("stop kills the helpers of a hung VM when `machine stop` fails, and when podman does not even list it as running", async () => {
@@ -134,7 +137,9 @@ describe("symlinked workspace folders (Move storage to the AW Disk)", () => {
     const ps = "  501 /app/krunkit --device virtio-blk,path=/h/aw-localaaa-arm64.raw\n  502 /app/gvproxy -listen-vfkit unixgram:///tmp/aw-localaaa/podman/g.sock\n";
     const mk = (running: boolean) => new LocalRuntime({ ...cfg, tmpRoot: "/tmp" }, {
       fs: mkFs({}),
-      kill: (pid) => void killed.push(pid),
+      sleep: async () => void (fakeNow += 1000),
+      now: () => fakeNow,
+      kill: (pid, sig) => void killed.push(sig === "SIGKILL" ? pid : -pid),
       run: async (cmd, args) => {
         const j = args.join(" ");
         if (cmd === "/bin/ps") return ok(ps);
@@ -145,10 +150,31 @@ describe("symlinked workspace folders (Move storage to the AW Disk)", () => {
       },
     });
     await mk(true).stop("localaaa");
-    expect(killed.sort()).toEqual([501, 502]);
+    expect(killed.sort()).toEqual([-502, -501, 501, 502].sort());
     killed.length = 0;
     await mk(false).stop("localaaa");
-    expect(killed.sort()).toEqual([501, 502]);
+    expect(killed.sort()).toEqual([-502, -501, 501, 502].sort());
+  });
+
+  it("a helper that exits on SIGTERM within the grace period is never SIGKILLed (slow but healthy stop)", async () => {
+    const sent: string[] = [];
+    let alive = true;
+    const rt = new LocalRuntime({ ...cfg, tmpRoot: "/tmp" }, {
+      fs: mkFs({}),
+      sleep: async () => void (fakeNow += 1000),
+      now: () => fakeNow,
+      kill: (pid, sig) => { sent.push(`${sig}:${pid}`); alive = false; },
+      run: async (cmd, args) => {
+        const j = args.join(" ");
+        if (cmd === "/bin/ps") return ok(alive ? "  501 /app/krunkit --device virtio-blk,path=/h/aw-localaaa-arm64.raw\n" : "");
+        if (j.includes("machine list") && j.includes("{{.Running}}")) return ok("aw-localaaa true\n");
+        if (j.startsWith("machine stop")) return { code: 1, stdout: "", stderr: "timed out" };
+        if (j.includes(" exists ")) return { code: 1, stdout: "", stderr: "" };
+        return ok();
+      },
+    });
+    await rt.stop("localaaa");
+    expect(sent).toEqual(["SIGTERM:501"]);
   });
 
   it("stop still reports the stop error when there is nothing to kill", async () => {

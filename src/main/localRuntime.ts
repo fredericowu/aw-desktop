@@ -259,7 +259,7 @@ export interface RuntimeDeps {
   /** Resolves symlinks (default fs.realpathSync); injected so tests need no real links. */
   realpath?: (p: string) => string;
   /** SIGKILL a pid (default process.kill); injected so tests never signal a real process. */
-  kill?: (pid: number) => void;
+  kill?: (pid: number, signal: "SIGTERM" | "SIGKILL") => void;
 }
 
 /** The one `<machine>*.raw` image under `home` (bounded walk, symlinks not followed), its logical size; null on zero or several. */
@@ -623,7 +623,7 @@ export class LocalRuntime {
   private readonly diskFile: (home: string) => number | null;
   private readonly machineDisk: (home: string, machine: string) => number | null;
   private readonly realpath: (p: string) => string;
-  private readonly kill: (pid: number) => void;
+  private readonly kill: (pid: number, signal: "SIGTERM" | "SIGKILL") => void;
 
   /** The roots this runtime was built with (read-only view for the storage code). */
   get config(): Readonly<RuntimeConfig> {
@@ -653,7 +653,7 @@ export class LocalRuntime {
     this.diskFile = deps.diskFileBytes ?? findDiskFileBytes;
     this.machineDisk = deps.machineDiskBytes ?? findMachineDiskBytes;
     this.realpath = deps.realpath ?? realpathSync;
-    this.kill = deps.kill ?? ((pid) => void process.kill(pid, "SIGKILL"));
+    this.kill = deps.kill ?? ((pid, signal) => void process.kill(pid, signal));
   }
 
   private get plat(): EnginePlatform {
@@ -841,21 +841,36 @@ export class LocalRuntime {
       await this.machineCmd(id, ["machine", "stop", machineName(id)], 120_000);
     } catch (err) {
       if (this.plat.dataLayout !== "host" || !(await this.killMachineHelpers(id))) throw err;
-      console.warn(`[localRuntime] ${machineName(id)}: stop did not finish (${String(err)}); killed the machine's helper processes`);
+      console.error(`[localRuntime] ${machineName(id)}: stop did not finish (${String(err)}); asked the machine's helper processes to exit, killed what stayed`);
     }
   }
-  /** SIGKILL this machine's krunkit/gvproxy/vfkit. True when at least one was found and signalled. */
-  private async killMachineHelpers(id: string): Promise<boolean> {
-    const ps = await this.run("/bin/ps", ["-axo", "pid=,command="], { env: { PATH: "/bin:/usr/bin" }, timeoutMs: 15_000 });
-    const pids = machineHelperPids(ps.stdout, machineName(id), process.pid);
-    for (const pid of pids) {
-      try {
-        this.kill(pid);
-      } catch {
-        // already gone
+  /** Ask this machine's krunkit/gvproxy/vfkit to exit (SIGTERM, so a slow but healthy VM can flush), wait up to `graceMs`, then SIGKILL
+   * whatever is left. True when at least one was found and signalled. */
+  private async killMachineHelpers(id: string, graceMs = 15_000): Promise<boolean> {
+    const find = async (): Promise<number[]> => {
+      const ps = await this.run("/bin/ps", ["-axo", "pid=,command="], { env: { PATH: "/bin:/usr/bin" }, timeoutMs: 15_000 });
+      return machineHelperPids(ps.stdout, machineName(id), process.pid);
+    };
+    const send = (pids: number[], signal: "SIGTERM" | "SIGKILL"): void => {
+      for (const pid of pids) {
+        try {
+          this.kill(pid, signal);
+        } catch {
+          // already gone
+        }
       }
+    };
+    const pids = await find();
+    if (pids.length === 0) return false;
+    send(pids, "SIGTERM");
+    const deadline = this.clock() + graceMs;
+    let left = pids;
+    while (left.length > 0 && this.clock() < deadline) {
+      await this.sleep(1000);
+      left = await find();
     }
-    return pids.length > 0;
+    send(left, "SIGKILL");
+    return true;
   }
   async machineRemove(id: string): Promise<void> {
     await this.machineCmd(id, ["machine", "rm", "--force", machineName(id)], 120_000);
