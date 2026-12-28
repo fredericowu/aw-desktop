@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, ftruncateSync, openSync, closeSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -162,10 +163,13 @@ describe("sparse copy and verify", () => {
     const sockDir = join(paths.defaultData, ".podman");
     mkdirSync(sockDir);
     const sock = join(sockDir, "aw-x-ignition.sock");
+    // sun_path is ~104 bytes on macOS, so a deep temp dir cannot hold a real socket there: fall back to a fifo (same skipped class).
     const srv = net.createServer();
-    await new Promise<void>((r) => srv.listen(sock, r));
+    const special = sock.length < 100 ? "socket" : "fifo";
+    if (special === "socket") await new Promise<void>((r) => srv.listen(sock, r));
+    else execFileSync("mkfifo", [sock]);
     try {
-      expect(lstatSync(sock).isSocket()).toBe(true);
+      expect(special === "socket" ? lstatSync(sock).isSocket() : lstatSync(sock).isFIFO()).toBe(true);
       const dst = join(base, "copy");
       await copyTree(paths.defaultData, dst);
       expect(existsSync(join(dst, ".podman", "aw-x-ignition.sock"))).toBe(false);
@@ -176,7 +180,7 @@ describe("sparse copy and verify", () => {
       rmSync(join(dst, ".podman"), { recursive: true });
       expect(await compareTree(paths.defaultData, dst)).toMatch(/entries differ/); // the directory itself is real data
     } finally {
-      srv.close();
+      if (srv.listening) srv.close();
     }
   });
   it("copyTree preserves modes and symlinks", async () => {
