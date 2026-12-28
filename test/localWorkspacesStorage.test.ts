@@ -34,7 +34,7 @@ async function setup() {
   const root = mk("s1-lw-");
   const cfg = { podmanPath: "/p", homesRoot: join(root, ".awd"), dataRoot: join(root, "aw-workspaces"), tmpRoot: join(root, "t"), path: "/bin" };
   const calls: string[] = [];
-  const runtime = new LocalRuntime(cfg, { run: async (_c, args, o) => (calls.push(`${o.env["HOME"]}|${args.join(" ")}`), { code: 0, stdout: "", stderr: "" }) });
+  const runtime = new LocalRuntime(cfg, { run: async (c, args, o) => (c === "/bin/ps" || calls.push(`${o.env["HOME"]}|${args.join(" ")}`), { code: 0, stdout: "", stderr: "" }) });
   const lw = new LocalWorkspaces(() => null, async () => undefined);
   let n = 0;
   const registry = new LocalRegistry({ store: fileStore(join(root, "reg.json")), isPortFree: async () => true, newId: () => `local${++n}` });
@@ -86,6 +86,7 @@ describe("LocalWorkspaces storage (per workspace)", () => {
   it("refuses to start when the drive is unplugged, before any engine call and without creating anything on this Mac", async () => {
     const { cfg, calls, lw, registry, a } = await setup();
     const drive = mk("s1-drive-");
+    vi.spyOn(lw, "start").mockResolvedValueOnce({} as never); // the smoke boot needs a real engine; stubbed here
     await lw.moveStorage(a.id, drive, "key", () => undefined);
     calls.length = 0;
     rmSync(drive, { recursive: true, force: true });
@@ -101,7 +102,9 @@ describe("LocalWorkspaces storage (per workspace)", () => {
   it("destroy removes the workspace's data on the drive and the kept copies, but not another workspace's", async () => {
     const { lw, registry, a, b } = await setup();
     const drive = mk("s1-drive-");
+    vi.spyOn(lw, "start").mockResolvedValueOnce({} as never); // the smoke boot needs a real engine; stubbed here
     await lw.moveStorage(a.id, drive, "key", () => undefined);
+    vi.spyOn(lw, "start").mockResolvedValueOnce({} as never); // the smoke boot needs a real engine; stubbed here
     await lw.moveStorage(b.id, drive, "key", () => undefined);
     const keptA = registry.get(a.id)!.previousStorage!.paths;
     await lw.destroy(a.id);
@@ -145,6 +148,7 @@ describe("LocalWorkspaces on an APFS disk image (card 4425bf3b; hdiutil mocked, 
       }
       return { code: 1, stdout: "", stderr: "unexpected" };
     });
+    vi.spyOn(lw, "start").mockResolvedValueOnce({} as never); // the smoke boot needs a real engine; stubbed here
     const st = await lw.moveStorage(a.id, mount, "key", () => undefined);
     expect(st?.image).toEqual({ path: imagePath, mountPoint: mount });
     expect(registry.get(a.id)?.storage?.image).toEqual({ path: imagePath, mountPoint: mount });
@@ -179,6 +183,7 @@ describe("LocalWorkspaces on an APFS disk image (card 4425bf3b; hdiutil mocked, 
       if (args[0] === "info") return { code: 0, stdout: infoFor(imagePath, mount), stderr: "" };
       return { code: 1, stdout: "", stderr: "unexpected" };
     });
+    vi.spyOn(lw, "start").mockResolvedValueOnce({} as never); // the smoke boot needs a real engine; stubbed here
     await lw.moveStorage(a.id, mount, "key", () => undefined);
     const before = registry.get(a.id)!.storage!;
     const linkBefore = require("node:fs").readlinkSync(join(cfg.dataRoot, a.id));
@@ -207,6 +212,7 @@ describe("LocalWorkspaces on an APFS disk image (card 4425bf3b; hdiutil mocked, 
     writeFileSync(imagePath, "x");
     vi.spyOn(hostHdiutil, "run").mockImplementation(async (args) =>
       args[0] === "info" ? { code: 0, stdout: infoFor(imagePath, mount), stderr: "" } : { code: 0, stdout: "", stderr: "" });
+    vi.spyOn(lw, "start").mockResolvedValueOnce({} as never); // the smoke boot needs a real engine; stubbed here
     await lw.moveStorage(a.id, mount, "key", () => undefined);
     // image detached and the host drive gone
     vi.spyOn(hostHdiutil, "run").mockImplementation(async (args) => ({ code: 0, stdout: args[0] === "info" ? infoFor("", null) : "", stderr: "" }));
@@ -222,6 +228,7 @@ describe("LocalWorkspaces on an APFS disk image (card 4425bf3b; hdiutil mocked, 
     const { lw, registry, a } = await setup();
     vi.spyOn(hostHdiutil, "run").mockResolvedValue({ code: 0, stdout: infoFor("", null), stderr: "" });
     const drive = mk("s1-drive-");
+    vi.spyOn(lw, "start").mockResolvedValueOnce({} as never); // the smoke boot needs a real engine; stubbed here
     await lw.moveStorage(a.id, drive, "key", () => undefined);
     expect(registry.get(a.id)?.storage?.image).toBeUndefined();
     expect(lw.storageInfo(a.id).image).toBeNull();

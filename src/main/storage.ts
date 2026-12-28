@@ -540,13 +540,20 @@ export async function moveWorkspaceStorage(root: string | null, d: MoveDeps): Pr
     const previous: PreviousStorage = { at: now().toISOString(), paths: [...(d.previous?.paths ?? []), ...keptPaths] };
     d.persist(storage, previous);
     undo.push(() => d.persist(d.storage, d.previous));
+    // Boot smoke test: the workspace must actually start from the new location before the switch is kept, running or not.
+    // (The copy verify alone cannot see a VM that hangs on its shared folder or disk: card 4445bf3b.)
     emit("starting");
-    if (d.wasRunning) {
-      assertStorageReady(d.id, storage, d.paths);
-      await d.start();
-    }
+    assertStorageReady(d.id, storage, d.paths);
+    await d.start();
+    if (!d.wasRunning) await d.stop();
     return { storage, previous };
   } catch (err) {
+    // A VM that half-started from the new location must be gone before the links go back and the old location boots.
+    try {
+      await d.stop();
+    } catch {
+      // best effort; the restart below reports a VM that is still stuck
+    }
     rollback();
     cleanupPartial();
     const restored = await restartAfterFailure();

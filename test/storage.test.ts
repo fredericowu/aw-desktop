@@ -219,12 +219,57 @@ describe("moveWorkspaceStorage", () => {
     expect(d.saved).toEqual([[r.storage, r.previous]]);
   });
 
-  it("does not restart a workspace that was not running", async () => {
+  it("boot-tests a workspace that was not running from the new location, then leaves it stopped", async () => {
     const base = tmp();
     const drive = tmp();
     const d = deps({ paths: seed(base), wasRunning: false });
     await moveWorkspaceStorage(drive, d);
-    expect(d.calls).toEqual(["stop"]);
+    expect(d.calls).toEqual(["stop", "start", "stop"]);
+  });
+
+  it("rolls back to the old location when the smoke boot fails, stopping the half-started VM first (stopped workspace)", async () => {
+    const base = tmp();
+    const drive = tmp();
+    const paths = seed(base);
+    const calls: string[] = [];
+    let starts = 0;
+    const d = deps({
+      paths,
+      wasRunning: false,
+      stop: async () => void calls.push("stop"),
+      start: async () => {
+        calls.push("start");
+        starts++;
+        throw new Error("podman machine start failed (exit 1)");
+      },
+    });
+    await expect(moveWorkspaceStorage(drive, d)).rejects.toMatchObject({ code: "switch_failed", restored: true });
+    expect(starts).toBe(1); // a stopped workspace is not started again after the rollback
+    expect(calls).toEqual(["stop", "start", "stop"]); // the hung VM is stopped before the links go back
+    expect(lstatSync(paths.defaultAwd).isSymbolicLink()).toBe(false);
+    expect(lstatSync(paths.defaultData).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(paths.defaultData, "postgres-password"), "utf8")).toBe("s3cret");
+    expect(existsSync(storageLayout(drive, ID).base)).toBe(false);
+    expect(d.saved.at(-1)).toEqual([undefined, undefined]); // registry back on the default disk
+  });
+
+  it("rolls back and restarts a running workspace on the old location when the smoke boot fails", async () => {
+    const base = tmp();
+    const drive = tmp();
+    const paths = seed(base);
+    const calls: string[] = [];
+    let starts = 0;
+    const d = deps({
+      paths,
+      stop: async () => void calls.push("stop"),
+      start: async () => {
+        calls.push("start");
+        if (++starts === 1) throw new Error("hung");
+      },
+    });
+    await expect(moveWorkspaceStorage(drive, d)).rejects.toMatchObject({ code: "switch_failed", restored: true });
+    expect(calls).toEqual(["stop", "start", "stop", "start"]);
+    expect(lstatSync(paths.defaultData).isSymbolicLink()).toBe(false);
   });
 
   it("refuses before touching anything when the destination fails a check (no stop, no change)", async () => {
@@ -277,7 +322,7 @@ describe("moveWorkspaceStorage", () => {
     expect(lstatSync(paths.defaultData).isSymbolicLink()).toBe(false);
     expect(readFileSync(join(paths.defaultData, "postgres-password"), "utf8")).toBe("s3cret");
     expect(existsSync(storageLayout(drive, ID).base)).toBe(false);
-    expect(d.calls).toEqual(["stop", "start", "start"]);
+    expect(d.calls).toEqual(["stop", "start", "stop", "start"]); // the half-started VM is stopped before the old location boots
     expect(d.saved.at(-1)).toEqual([undefined, undefined]);
   });
 
