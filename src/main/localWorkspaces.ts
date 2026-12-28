@@ -679,6 +679,7 @@ export class LocalWorkspaces {
         stop: async () => {
           beforeStop(); // the checks passed: only now close the workspace window
           // Stop only this workspace's engine, even when it is not in `running` (its VM may still be up).
+          this.supervisor.unwatch(id); // the smoke start of a stopped workspace watches it; a deliberate stop must not be "recovered"
           await this.runtime.stop(id);
           await this.fronts.get(id)?.close();
           this.fronts.delete(id);

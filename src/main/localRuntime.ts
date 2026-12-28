@@ -14,7 +14,8 @@ import { execFile } from "node:child_process";
 import { darwinPlatform, type EnginePlatform } from "./enginePlatform";
 import { get as httpGet } from "node:http";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
+import { machineConfigPath, machineHelperPids, pinMountSources } from "./machineGuard";
 import { basename, dirname, join, posix, relative, isAbsolute } from "node:path";
 import type { LocalWorkspace } from "./localRegistry";
 import { FLOOR_OVERRIDE_FILE, resolveFloor, type Floor, type StorageReading } from "./enginePreflight";
@@ -255,6 +256,10 @@ export interface RuntimeDeps {
    * `podman machine set --disk-size` truncates this file before it saves the new size, so after a half-done resize the
    * file can be larger than the saved setting. macOS only. */
   machineDiskBytes?: (home: string, machine: string) => number | null;
+  /** Resolves symlinks (default fs.realpathSync); injected so tests need no real links. */
+  realpath?: (p: string) => string;
+  /** SIGKILL a pid (default process.kill); injected so tests never signal a real process. */
+  kill?: (pid: number) => void;
 }
 
 /** The one `<machine>*.raw` image under `home` (bounded walk, symlinks not followed), its logical size; null on zero or several. */
@@ -617,6 +622,8 @@ export class LocalRuntime {
   private readonly hostFree: (dir: string) => number | null;
   private readonly diskFile: (home: string) => number | null;
   private readonly machineDisk: (home: string, machine: string) => number | null;
+  private readonly realpath: (p: string) => string;
+  private readonly kill: (pid: number) => void;
 
   /** The roots this runtime was built with (read-only view for the storage code). */
   get config(): Readonly<RuntimeConfig> {
@@ -645,6 +652,8 @@ export class LocalRuntime {
       });
     this.diskFile = deps.diskFileBytes ?? findDiskFileBytes;
     this.machineDisk = deps.machineDiskBytes ?? findMachineDiskBytes;
+    this.realpath = deps.realpath ?? realpathSync;
+    this.kill = deps.kill ?? ((pid) => void process.kill(pid, "SIGKILL"));
   }
 
   private get plat(): EnginePlatform {
@@ -778,7 +787,14 @@ export class LocalRuntime {
     const n = machineName(id);
     for (const sock of [`${n}-gvproxy.sock`, `${n}-api.sock`, `${n}.sock`]) this.fs.rmrf(join(p.tmp, "podman", sock));
     const patched = await this.patchDistroBootstrap(id);
-    await this.machineCmd(id, ["machine", "start", machineName(id)], 300_000);
+    this.pinMountSources(id);
+    try {
+      await this.machineCmd(id, ["machine", "start", machineName(id)], 300_000);
+    } catch (err) {
+      // A guest that hangs while booting leaves krunkit and gvproxy running after podman gave up: nothing else would ever stop them.
+      if (this.plat.dataLayout === "host") await this.killMachineHelpers(id).catch(() => false);
+      throw err;
+    }
     await this.fillGuestDisk(id);
     // The bootstrap runs systemd in the plain cgroup if the move fails (the workspace still starts, by design), so say so.
     if (this.plat.distroBootstrap && !(await this.engineHasControllers(id))) {
@@ -801,8 +817,45 @@ export class LocalRuntime {
       console.warn(`[localRuntime] ${machineName(id)}: could not extend the guest filesystem to the disk size: ${String(err)}`);
     }
   }
+  /** macOS: keep the virtio-fs Source of the machine's mounts at the real path (see machineGuard.ts). Best effort: a missing
+   * config (machine not created yet) or an unresolvable target changes nothing, and the start reports the real problem. */
+  private pinMountSources(id: string): void {
+    if (this.plat.dataLayout !== "host") return;
+    const file = machineConfigPath(workspacePaths(this.cfg, id).home, this.plat.provider(this.cfg.arch ?? process.arch), machineName(id));
+    try {
+      const raw = this.fs.readFile(file);
+      if (raw === null) return;
+      const r = pinMountSources(raw, this.realpath);
+      if (r.changed.length > 0) {
+        this.fs.writeFile(file, r.json);
+        console.warn(`[localRuntime] ${machineName(id)}: pointed the shared folder at its real path (${r.changed.join(", ")})`);
+      }
+    } catch (err) {
+      console.warn(`[localRuntime] ${machineName(id)}: could not check the machine's shared folder path: ${String(err)}`);
+    }
+  }
+  /** `machine stop` first; when it fails or times out (a guest that never answers cannot be stopped politely), kill this machine's
+   * helpers. Throws only when nothing was left to kill, so a real stop error is still reported. */
   async machineStop(id: string): Promise<void> {
-    await this.machineCmd(id, ["machine", "stop", machineName(id)], 120_000);
+    try {
+      await this.machineCmd(id, ["machine", "stop", machineName(id)], 120_000);
+    } catch (err) {
+      if (this.plat.dataLayout !== "host" || !(await this.killMachineHelpers(id))) throw err;
+      console.warn(`[localRuntime] ${machineName(id)}: stop did not finish (${String(err)}); killed the machine's helper processes`);
+    }
+  }
+  /** SIGKILL this machine's krunkit/gvproxy/vfkit. True when at least one was found and signalled. */
+  private async killMachineHelpers(id: string): Promise<boolean> {
+    const ps = await this.run("/bin/ps", ["-axo", "pid=,command="], { env: { PATH: "/bin:/usr/bin" }, timeoutMs: 15_000 });
+    const pids = machineHelperPids(ps.stdout, machineName(id), process.pid);
+    for (const pid of pids) {
+      try {
+        this.kill(pid);
+      } catch {
+        // already gone
+      }
+    }
+    return pids.length > 0;
   }
   async machineRemove(id: string): Promise<void> {
     await this.machineCmd(id, ["machine", "rm", "--force", machineName(id)], 120_000);
@@ -1735,6 +1788,9 @@ export class LocalRuntime {
         if (await this.exists(id, ["container", "exists", c])) await this.pm(id, ["stop", c]);
       }
       await this.machineStop(id);
+    } else if (this.plat.dataLayout === "host") {
+      // Not running as far as podman says, but a VM that never finished booting still holds its helpers.
+      await this.killMachineHelpers(id).catch(() => false);
     }
   }
 
