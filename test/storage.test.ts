@@ -157,7 +157,9 @@ describe("sparse copy and verify", () => {
     expect(await compareTree(paths.defaultData, dst)).toMatch(/entries differ/);
   });
   it("a unix socket in the source (stale .podman ignition socket) is skipped by copy and does not fail the verify", async () => {
-    const base = tmp();
+    // Short base: a unix socket path is limited to ~104 bytes on macOS, and os.tmpdir() there is long.
+    const base = realpathSync(mkdtempSync("/tmp/s1-"));
+    roots.push(base);
     const paths = seed(base);
     const sockDir = join(paths.defaultData, ".podman");
     mkdirSync(sockDir);
