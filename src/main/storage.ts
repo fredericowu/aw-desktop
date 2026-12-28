@@ -318,9 +318,22 @@ async function sameContent(a: string, b: string, onBytes: (n: number) => void): 
   }
 }
 
+/** Names in `dir` that copyTree carries over. Sockets, fifos and devices are runtime-only (e.g. .podman/*-ignition.sock) and are
+ * never copied, so the verify must not count them either: listing them made every workspace with a stale socket fail with
+ * "entries differ". Regular files, directories and symlinks (all the real data) are still compared strictly. */
+async function copyableNames(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const name of (await fsp.readdir(dir)).sort()) {
+    const st = await fsp.lstat(join(dir, name));
+    if (st.isSymbolicLink() || st.isDirectory() || st.isFile()) out.push(name);
+  }
+  return out;
+}
+
 /** First difference between two trees (names, types, link targets, sizes, content), or null when identical. */
 export async function compareTree(a: string, b: string, onBytes: (n: number) => void = () => undefined): Promise<string | null> {
   const sa = await fsp.lstat(a);
+  if (!sa.isSymbolicLink() && !sa.isDirectory() && !sa.isFile()) return null; // runtime-only entry, not copied (see copyableNames)
   let sb;
   try {
     sb = await fsp.lstat(b);
@@ -331,8 +344,8 @@ export async function compareTree(a: string, b: string, onBytes: (n: number) => 
   if (sa.isSymbolicLink()) return (await fsp.readlink(a)) === (await fsp.readlink(b)) ? null : `link differs: ${a}`;
   if (sa.isFile()) return (await sameContent(a, b, onBytes)) ? null : `content differs: ${a}`;
   if (!sa.isDirectory()) return null;
-  const na = (await fsp.readdir(a)).sort();
-  const nb = (await fsp.readdir(b)).sort();
+  const na = await copyableNames(a);
+  const nb = await copyableNames(b);
   if (na.join("\0") !== nb.join("\0")) return `entries differ: ${a}`;
   for (const name of na) {
     const d = await compareTree(join(a, name), join(b, name), onBytes);

@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, ftruncateSync, openSync, closeSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -156,6 +156,29 @@ describe("sparse copy and verify", () => {
     rmSync(join(dst, "redis"), { recursive: true });
     expect(await compareTree(paths.defaultData, dst)).toMatch(/entries differ/);
   });
+  it("a unix socket in the source (stale .podman ignition socket) is skipped by copy and does not fail the verify", async () => {
+    const base = tmp();
+    const paths = seed(base);
+    const sockDir = join(paths.defaultData, ".podman");
+    mkdirSync(sockDir);
+    const sock = join(sockDir, "aw-x-ignition.sock");
+    const srv = net.createServer();
+    await new Promise<void>((r) => srv.listen(sock, r));
+    try {
+      expect(lstatSync(sock).isSocket()).toBe(true);
+      const dst = join(base, "copy");
+      await copyTree(paths.defaultData, dst);
+      expect(existsSync(join(dst, ".podman", "aw-x-ignition.sock"))).toBe(false);
+      expect(await compareTree(paths.defaultData, dst)).toBeNull();
+      // real data is still strict next to the socket
+      writeFileSync(join(dst, "postgres", "PG_VERSION"), "17\n");
+      expect(await compareTree(paths.defaultData, dst)).toMatch(/content differs/);
+      rmSync(join(dst, ".podman"), { recursive: true });
+      expect(await compareTree(paths.defaultData, dst)).toMatch(/entries differ/); // the directory itself is real data
+    } finally {
+      srv.close();
+    }
+  });
   it("copyTree preserves modes and symlinks", async () => {
     const base = tmp();
     const paths = seed(base);
@@ -215,9 +238,13 @@ describe("moveWorkspaceStorage", () => {
     const base = tmp();
     const drive = tmp();
     const paths = seed(base);
-    const d = deps({ paths });
-    // A fifo is skipped by the copy, so the verify step sees a mismatch (root-safe way to force a bad copy).
-    execFileSync("mkfifo", [join(paths.defaultData, "postgres", "pipe")]);
+    // The source changes after the copy and before the verify (root-safe way to force a bad copy).
+    const d = deps({
+      paths,
+      onProgress: (p) => {
+        if (p.phase === "verifying" && p.doneBytes === 0) writeFileSync(join(paths.defaultData, "postgres", "PG_VERSION"), "changed while copying\n");
+      },
+    });
     await expect(moveWorkspaceStorage(drive, d)).rejects.toMatchObject({ code: "copy_failed", restored: true });
     expect(d.calls).toEqual(["stop", "start"]);
     expect(lstatSync(paths.defaultData).isDirectory()).toBe(true);
