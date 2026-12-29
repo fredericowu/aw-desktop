@@ -149,6 +149,8 @@ export interface TargetProbes {
   fsType(path: string): Promise<string | null>;
   /** Free bytes on the volume holding `path`, or null when unknown. */
   freeBytes(path: string): number | null;
+  /** Optional: block until written data has left the page cache (best effort, never throws). */
+  flush?(): Promise<void>;
 }
 
 /** `diskutil info -plist <path>` -> the FilesystemType value, lowercase. */
@@ -544,6 +546,9 @@ export async function moveWorkspaceStorage(root: string | null, d: MoveDeps): Pr
     // (The copy verify alone cannot see a VM that hangs on its shared folder or disk: card 4445bf3b.)
     emit("starting");
     assertStorageReady(d.id, storage, d.paths);
+    // Push the copy out of the page cache and the disk image's own write-back first: a guest booted while the volume is still
+    // draining ~60 GB cannot read /boot in time and never opens sshd (measured on the Mac mini, fskit exFAT under the image).
+    await d.probes.flush?.();
     await d.start();
     if (!d.wasRunning) await d.stop();
     return { storage, previous };

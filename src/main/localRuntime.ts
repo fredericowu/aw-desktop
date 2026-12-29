@@ -89,6 +89,10 @@ export interface UpgradeOptions {
 /** wsl.exe's generic failure code, returned when it cannot start a command in a distro that is up a moment later. */
 const TRANSIENT_WSL = /exit status 0xffffffff/i;
 const SSH_ATTEMPTS = 4;
+/** `machine start` tries for a guest whose sshd was not reachable in time, and the pause between them. */
+const START_ATTEMPTS = 3;
+const START_RETRY_DELAY_MS = 20_000;
+const SSH_NOT_READY = /not listening on ssh port|did not transition into running state/i;
 const CONTAINER_WORKDIR = "/opt/aw-workspace";
 const CONTAINER_HOME = "/home/ubuntu";
 const CONTAINER_SOCK = "/run/podman.sock";
@@ -788,12 +792,21 @@ export class LocalRuntime {
     for (const sock of [`${n}-gvproxy.sock`, `${n}-api.sock`, `${n}.sock`]) this.fs.rmrf(join(p.tmp, "podman", sock));
     const patched = await this.patchDistroBootstrap(id);
     this.pinMountSources(id);
-    try {
-      await this.machineCmd(id, ["machine", "start", machineName(id)], 300_000);
-    } catch (err) {
-      // A guest that hangs while booting leaves krunkit and gvproxy running after podman gave up: nothing else would ever stop them.
-      if (this.plat.dataLayout === "host") await this.killMachineHelpers(id).catch(() => false);
-      throw err;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.machineCmd(id, ["machine", "start", machineName(id)], 300_000);
+        break;
+      } catch (err) {
+        // A guest that hangs while booting leaves krunkit and gvproxy running after podman gave up: nothing else would ever stop them.
+        if (this.plat.dataLayout === "host") await this.killMachineHelpers(id).catch(() => false);
+        // The guest was too slow to open sshd before gvproxy's own deadline, which is what a VM disk on a busy or slow-to-answer
+        // volume (the AW Disk right after a big copy: measured, the guest needed >100s to find /boot) looks like. The VM itself is
+        // fine, and it boots in ~15s once the volume is quiet, so the same start is worth repeating before giving up.
+        if (attempt >= START_ATTEMPTS || this.plat.dataLayout !== "host" || !SSH_NOT_READY.test(String(err))) throw err;
+        console.warn(`[localRuntime] ${machineName(id)}: start ${attempt} did not reach ssh in time (${String(err).slice(0, 200)}); trying again`);
+        await this.sleep(START_RETRY_DELAY_MS);
+        for (const sock of [`${machineName(id)}-gvproxy.sock`, `${machineName(id)}-api.sock`, `${machineName(id)}.sock`]) this.fs.rmrf(join(p.tmp, "podman", sock));
+      }
     }
     await this.fillGuestDisk(id);
     // The bootstrap runs systemd in the plain cgroup if the move fails (the workspace still starts, by design), so say so.
