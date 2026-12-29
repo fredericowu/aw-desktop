@@ -133,6 +133,8 @@ export interface AwBridge {
   storageImageResize?(slug: string, sizeGb: number, confirmShrink: boolean): Promise<ImageOpResult>;
   /** Rename the volume of the workspace's mounted disk image (nothing on it running). */
   storageImageRename?(slug: string, name: string): Promise<ImageOpResult>;
+  storageMoves?(): Promise<StorageMoveState[]>;
+  storageMoveDismiss?(slug: string): Promise<null>;
   onStorageProgress?(cb: (p: StorageProgress) => void): () => void;
   /** Start (or resume / retry) an existing local workspace and open it. Never creates one. */
   finishLocalSetup(slug: string): Promise<ApiResult<null>>;
@@ -182,6 +184,26 @@ export interface StorageProgress {
   phase: "checking" | "stopping" | "copying" | "verifying" | "switching" | "starting";
   doneBytes?: number;
   totalBytes?: number;
+}
+
+/** Main-process view of a storage move, for the workspace list. Survives closing the window. */
+export interface StorageMoveState {
+  slug: string;
+  /** Folder the data is moving to; null = back to the default disk. */
+  target: string | null;
+  status: "running" | "done" | "failed";
+  phase: StorageProgress["phase"];
+  /** Bytes of the current phase; null outside copying/verifying. */
+  doneBytes: number | null;
+  totalBytes: number | null;
+  percent: number | null;
+  rateBytesPerSec: number | null;
+  etaSec: number | null;
+  elapsedSec: number;
+  /** Result text once status is done/failed. */
+  message: string | null;
+  code: string | null;
+  restored: boolean | null;
 }
 
 export type BootstrapStepId = "machine" | "image" | "postgres" | "redis" | "workspace" | "running";
