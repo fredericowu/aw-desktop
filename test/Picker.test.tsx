@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Picker } from "../src/renderer/screens/Picker";
 import type { PreflightResult } from "../src/shared/preflight";
-import type { ApiResult, AuthState, AwBridge, BootstrapProgress, WorkspaceInfo, WorkspaceListData } from "../src/shared/types";
+import type { ApiResult, AuthState, AwBridge, BootstrapProgress, StorageMoveState, WorkspaceInfo, WorkspaceListData } from "../src/shared/types";
 
 const state: AuthState = { stage: "picker", user: null, error: null, apex: "aw.tekflox.com" };
 const ws = (over: Partial<WorkspaceInfo>): WorkspaceInfo => ({
@@ -601,5 +601,73 @@ describe("Upgrade local workspace", () => {
     fireEvent.click(screen.getByText("Retry"));
     await waitFor(() => expect(b.upgradeLocalWorkspace).toHaveBeenCalledWith("localaaa"));
     expect(b.finishLocalSetup).not.toHaveBeenCalled();
+  });
+});
+
+describe("Storage move in the workspace list (card 4455bf3b)", () => {
+  const GB = 1024 ** 3;
+  const running = (over: Partial<StorageMoveState> = {}): StorageMoveState => ({
+    slug: "localmv", target: "/Volumes/AW Disk", status: "running", phase: "copying", doneBytes: 12 * GB, totalBytes: 48 * GB, percent: 25,
+    rateBytesPerSec: 40 * 1024 ** 2, etaSec: 5400, elapsedSec: 900, message: null, code: null, restored: null, ...over,
+  });
+
+  it("shows phase, bytes, percent, rate, ETA and elapsed, and no Start/Stop/Remove/Storage", async () => {
+    bridge({ workspaces: [ws({ name: "localmv", display_name: "mini" })], storageMoves: vi.fn(async () => [running()]) });
+    render(<Picker state={state} />);
+    const row = await screen.findByTestId("moving-localmv");
+    expect(row.textContent).toContain("Moving storage to /Volumes/AW Disk");
+    expect(screen.getByTestId("move-phase-localmv").textContent).toBe("Copying");
+    const d = screen.getByTestId("move-detail-localmv").textContent!;
+    expect(d).toContain("12 GB of 48 GB (25%)");
+    expect(d).toContain("40 MB/s");
+    expect(d).toContain("about 1 h 30 min left");
+    expect(d).toContain("15 min elapsed");
+    expect(row.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("25");
+    expect(screen.queryByText("Start")).toBeNull();
+    expect(screen.queryByTestId("remove-localmv")).toBeNull();
+    expect(screen.queryByTestId("stop-localmv")).toBeNull();
+  });
+
+  it("verify and test boot phases are labelled", async () => {
+    const mv = vi.fn(async () => [running({ phase: "verifying" })]);
+    bridge({ workspaces: [ws({ name: "localmv" })], storageMoves: mv });
+    render(<Picker state={state} />);
+    expect((await screen.findByTestId("move-phase-localmv")).textContent).toBe("Verifying the copy");
+  });
+
+  it("another workspace's Remove and Storage are disabled while a move runs", async () => {
+    bridge({
+      storageInfo: vi.fn(async () => null) as unknown as AwBridge["storageInfo"],
+      workspaces: [ws({ name: "localmv" }), ws({ name: "localot", display_name: "other", status: "running" })],
+      storageMoves: vi.fn(async () => [running()]),
+    });
+    render(<Picker state={state} />);
+    await screen.findByTestId("moving-localmv");
+    await waitFor(() => expect((screen.getByTestId("remove-localot") as HTMLButtonElement).disabled).toBe(true));
+    expect((screen.getByTestId("storage-localot") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("stop-localot") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("a failed result stays visible with its reason until dismissed", async () => {
+    const dismiss = vi.fn(async () => null);
+    bridge({
+      workspaces: [ws({ name: "localmv", display_name: "mini" })],
+      storageMoves: vi.fn(async () => [running({ status: "failed", message: "The workspace could not start from the new location, so it was put back where it was.", restored: true })]),
+      storageMoveDismiss: dismiss,
+    });
+    render(<Picker state={state} />);
+    const r = await screen.findByTestId("move-result-localmv");
+    expect(r.textContent).toContain("Storage move failed");
+    expect(r.textContent).toContain("put back where it was");
+    expect(screen.getByText("Start")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("move-dismiss-localmv"));
+    await waitFor(() => expect(dismiss).toHaveBeenCalledWith("localmv"));
+    await waitFor(() => expect(screen.queryByTestId("move-result-localmv")).toBeNull());
+  });
+
+  it("a finished move shows success until dismissed", async () => {
+    bridge({ workspaces: [ws({ name: "localmv" })], storageMoves: vi.fn(async () => [running({ status: "done", message: "Done. The workspace now keeps its data on the new drive." })]) });
+    render(<Picker state={state} />);
+    expect((await screen.findByTestId("move-result-localmv")).textContent).toContain("Storage move finished");
   });
 });

@@ -26,6 +26,7 @@ import { RecoveryBanner } from "./recoveryBanner";
 import { LocalLimitReachedError } from "./localRegistry";
 import { MoveError } from "./storage";
 import type { ImageOpResult, ImageRequest } from "../shared/diskImage";
+import { StorageMoveTracker } from "./storageMoveTracker";
 import { openIfCurrent, SessionScope, type SessionHandle, SetupSlot, scopedExclusive } from "./localBootstrap";
 import { advance, complete, fail, startProgress } from "../shared/bootstrapState";
 import { ENGINE_PREFLIGHT_COPY, UPGRADE_COPY, reclaimedCopy } from "../shared/errorCopy";
@@ -62,7 +63,15 @@ let currentToken: string | null = null;
 
 let bootstrapProgress: BootstrapProgress | null = null;
 const setupSlot = new SetupSlot();
-const BUSY_MESSAGE = `A setup is already running on ${process.platform === "win32" ? "this PC" : "this Mac"}.`;
+const SETUP_BUSY_MESSAGE = `A setup is already running on ${process.platform === "win32" ? "this PC" : "this Mac"}.`;
+/** Live storage move (card 4455bf3b). While it runs the setup slot is held, so every refusal names it instead of the generic message. */
+const storageMoves = new StorageMoveTracker();
+const busyMessage = (): string => {
+  const m = storageMoves.active;
+  if (!m) return SETUP_BUSY_MESSAGE;
+  const name = local.registry.get(m.slug)?.name ?? "a workspace";
+  return `Moving storage for ${name}${m.target ? ` to ${m.target}` : " back to this Mac"}. Wait for the move to finish before doing anything else with workspaces.`;
+};
 /** A setup job belongs to the sign-in session that started it. */
 const sessionScope = new SessionScope();
 
@@ -382,7 +391,7 @@ async function upgradeLocal(id: string, scope: SessionHandle): Promise<void> {
 async function window_startLocal(id: string): Promise<{ ok: boolean; error?: string }> {
   const ws = local.registry.get(id);
   if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
-  const r = await scopedExclusive<{ ok: boolean; error?: string }>(setupSlot, sessionScope, { ok: false, error: `A setup is already running on ${process.platform === "win32" ? "this PC" : "this Mac"}.` }, async (scope, handOff) => {
+  const r = await scopedExclusive<{ ok: boolean; error?: string }>(setupSlot, sessionScope, { ok: false, error: busyMessage() }, async (scope, handOff) => {
     handOff();
     void startLocal(id, scope);
     return { ok: true };
@@ -708,7 +717,7 @@ function registerIpcHandlers(): void {
     }
     // A running LOCAL workspace opens under the setup slot, so it can never overlap a Stop (or remove/upgrade) of it.
     if (lw) {
-      if (!setupSlot.claim()) return { ok: false, error: BUSY_MESSAGE };
+      if (!setupSlot.claim()) return { ok: false, error: busyMessage() };
       try {
         // Re-check inside the slot: a Stop that held it may have just finished.
         if (!local.isRunning(slug)) return { ok: false, error: "workspace_not_running" };
@@ -750,7 +759,7 @@ function registerIpcHandlers(): void {
     return true;
   });
 
-  const BUSY = { ok: false, error: BUSY_MESSAGE, code: "bootstrap_running" } as const;
+  const busy = () => ({ ok: false, error: busyMessage(), code: "bootstrap_running" }) as const;
 
   // Cap is enforced HERE (main process), per signed-in account, before anything is created.
   ipcMain.handle("aw:createLocalWorkspace", async (_e, name: string, storageRoot?: string): Promise<ApiResult<WorkspaceInfo>> => {
@@ -758,7 +767,7 @@ function registerIpcHandlers(): void {
     const sub = currentSub();
     if (!sub) return { ok: false, error: "session_lost" };
     // Bound to the session at IPC entry, before any await.
-    return scopedExclusive<ApiResult<WorkspaceInfo>>(setupSlot, sessionScope, BUSY, async (scope, handOff) => {
+    return scopedExclusive<ApiResult<WorkspaceInfo>>(setupSlot, sessionScope, busy(), async (scope, handOff) => {
       try {
         const pre = await preflight();
         // Sign-out can land while the probe runs: never create a registry row for a dead session.
@@ -791,7 +800,7 @@ function registerIpcHandlers(): void {
   // Start / resume / retry an existing local workspace: never creates one.
   ipcMain.handle("aw:finishLocalSetup", async (_e, id: string): Promise<ApiResult<null>> => {
     if (!currentToken) return { ok: false, error: "session_lost" };
-    return scopedExclusive<ApiResult<null>>(setupSlot, sessionScope, BUSY, async (scope, handOff) => {
+    return scopedExclusive<ApiResult<null>>(setupSlot, sessionScope, busy(), async (scope, handOff) => {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
       handOff();
@@ -803,7 +812,7 @@ function registerIpcHandlers(): void {
   // Explicit, user-confirmed upgrade of one local workspace to the bundled core. Never runs on its own.
   ipcMain.handle("aw:upgradeLocalWorkspace", async (_e, id: string): Promise<ApiResult<null>> => {
     if (!currentToken) return { ok: false, error: "session_lost" };
-    return scopedExclusive<ApiResult<null>>(setupSlot, sessionScope, BUSY, async (scope, handOff) => {
+    return scopedExclusive<ApiResult<null>>(setupSlot, sessionScope, busy(), async (scope, handOff) => {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
       if (!platformFor().supportsUpgrade) return { ok: false, error: "upgrade_unsupported", code: "upgrade_unsupported" };
@@ -820,7 +829,7 @@ function registerIpcHandlers(): void {
   // Remove a local workspace and all of its data. Same slot as setup, so it can never race a bootstrap.
   ipcMain.handle("aw:removeLocalWorkspace", async (_e, id: string): Promise<ApiResult<null>> => {
     if (!currentToken) return { ok: false, error: "session_lost" };
-    return scopedExclusive<ApiResult<null>>(setupSlot, sessionScope, BUSY, async () => {
+    return scopedExclusive<ApiResult<null>>(setupSlot, sessionScope, busy(), async () => {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
       try {
@@ -844,7 +853,7 @@ function registerIpcHandlers(): void {
   // Same slot as start/remove so it can never race them.
   ipcMain.handle("aw:stopLocalWorkspace", async (_e, id: string): Promise<ApiResult<null>> => {
     if (!currentToken) return { ok: false, error: "session_lost" };
-    return scopedExclusive<ApiResult<null>>(setupSlot, sessionScope, BUSY, async () => {
+    return scopedExclusive<ApiResult<null>>(setupSlot, sessionScope, busy(), async () => {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
       try {
@@ -890,12 +899,16 @@ function registerIpcHandlers(): void {
   // The move claims the setup slot for its whole run, so it can never race a start, upgrade, grow or remove. Only this workspace stops.
   ipcMain.handle("aw:storageMove", async (_e, id: string, root: string | null): Promise<ApiResult<{ location: "default" | "external" }>> => {
     if (!currentToken) return { ok: false, error: "session_lost" };
-    return scopedExclusive<ApiResult<{ location: "default" | "external" }>>(setupSlot, sessionScope, { ok: false, error: BUSY_MESSAGE }, async () => {
+    return scopedExclusive<ApiResult<{ location: "default" | "external" }>>(setupSlot, sessionScope, { ok: false, error: busyMessage() }, async () => {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
+      storageMoves.begin(id, root);
       try {
         const key = cachedIdentityPublicKey() ?? (await identityPublicKey());
-        const storage = await local.moveStorage(id, root, key, (p) => liveAuthWindow()?.webContents.send("aw:storage-progress", { slug: id, ...p }), () => {
+        const storage = await local.moveStorage(id, root, key, (p) => {
+          storageMoves.progress({ slug: id, ...p });
+          liveAuthWindow()?.webContents.send("aw:storage-progress", { slug: id, ...p });
+        }, () => {
           // Called once the checks passed, right before the workspace stops.
           if (shellLocalPort === ws.uiPort) {
             shellWindow?.close();
@@ -903,15 +916,27 @@ function registerIpcHandlers(): void {
             shellLocalPort = null;
           }
         });
+        storageMoves.finish(id, { ok: true, message: storage ? "Done. The workspace now keeps its data on the new drive. The old copy is still on this Mac until you delete it." : "Done. The workspace keeps its data on this Mac again. The old copy is still on the drive until you delete it." });
         return { ok: true, data: { location: storage ? "external" : "default" } };
       } catch (err) {
         void logFailure("storage_move", err);
-        if (err instanceof MoveError) return { ok: false, error: err.message, code: err.code };
+        if (err instanceof MoveError) {
+          storageMoves.finish(id, { ok: false, message: err.message, code: err.code, restored: err.restored });
+          return { ok: false, error: err.message, code: err.code };
+        }
+        storageMoves.finish(id, { ok: false, message: "The move failed. Nothing was changed.", code: "move_failed" });
         return { ok: false, error: "The move failed. Nothing was changed.", code: "move_failed" };
       } finally {
         if (local.registry.get(id)) liveAuthWindow()?.webContents.send("aw:workspace-status", local_row(id));
       }
     });
+  });
+  // Live + last result of storage moves, polled by the workspace list. Only this account's workspaces.
+  ipcMain.handle("aw:storageMoves", () => storageMoves.all().filter((m) => local.registry.get(m.slug)?.sub === currentSub()));
+  ipcMain.handle("aw:storageMoveDismiss", (_e, id: string) => {
+    const ws = local.registry.get(id);
+    if (ws && ws.sub === currentSub()) storageMoves.dismiss(id);
+    return null;
   });
   // ---- APFS disk image on a non-APFS drive (card 4425bf3b) ----
   ipcMain.handle("aw:storageImageCheck", (_e, req: ImageRequest) => local.previewStorageImage(req));
@@ -931,7 +956,7 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle("aw:storageEject", async (_e, id: string): Promise<ApiResult<null>> => {
     if (!currentToken) return { ok: false, error: "session_lost" };
-    return scopedExclusive<ApiResult<null>>(setupSlot, sessionScope, BUSY, async () => {
+    return scopedExclusive<ApiResult<null>>(setupSlot, sessionScope, busy(), async () => {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub()) return { ok: false, error: "unknown_workspace" };
       const affected = local.workspacesOnImage(id);
@@ -966,7 +991,7 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle("aw:storageImageResize", async (_e, id: string, sizeGb: number, confirmShrink: boolean): Promise<ImageOpResult> => {
     if (!currentToken) return { ok: false, code: "session_lost", message: "Sign in again to continue." };
-    const res = await scopedExclusive<ImageOpResult>(setupSlot, sessionScope, { ok: false, code: "bootstrap_running", message: BUSY_MESSAGE }, async () => {
+    const res = await scopedExclusive<ImageOpResult>(setupSlot, sessionScope, { ok: false, code: "bootstrap_running", message: busyMessage() }, async () => {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub()) return { ok: false, code: "unknown_workspace", message: "Unknown workspace." };
       const affected = local.workspacesOnImage(id);
@@ -991,7 +1016,7 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle("aw:storageImageRename", async (_e, id: string, name: string): Promise<ImageOpResult> => {
     if (!currentToken) return { ok: false, code: "session_lost", message: "Sign in again to continue." };
-    const res = await scopedExclusive<ImageOpResult>(setupSlot, sessionScope, { ok: false, code: "bootstrap_running", message: BUSY_MESSAGE }, async () => {
+    const res = await scopedExclusive<ImageOpResult>(setupSlot, sessionScope, { ok: false, code: "bootstrap_running", message: busyMessage() }, async () => {
       const ws = local.registry.get(id);
       if (!ws || ws.sub !== currentSub()) return { ok: false, code: "unknown_workspace", message: "Unknown workspace." };
       try {

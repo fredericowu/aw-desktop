@@ -4,9 +4,11 @@ import type {
   ApiResult,
   AuthState,
   BootstrapProgress,
+  StorageMoveState,
   WorkspaceInfo,
 } from "../../shared/types";
 import { StorageModal, StoragePicker } from "./Storage";
+import { MoveProgress, MoveResult } from "./StorageMoveStatus";
 import { STEP_LABEL } from "../../shared/bootstrapState";
 import { PHASE_LABEL, UPGRADE_COPY, failureCopy } from "../../shared/errorCopy";
 import {
@@ -46,6 +48,23 @@ export function Picker({ state }: { state: AuthState }) {
   const [storage, setStorage] = useState<Storage | null>(null);
   // Name typed in Create, kept until the new row shows up in the list. slug is null while the create call is in flight
   // (progress can start before it resolves), then the new workspace's id. Never rendered; only its name is.
+  // Storage moves run in the main process; poll it so the list shows live progress even after the window was closed and reopened.
+  const [moves, setMoves] = useState<StorageMoveState[]>([]);
+  const movesActive = moves.some((m) => m.status === "running");
+  useEffect(() => {
+    if (!window.aw.storageMoves) return;
+    let live = true;
+    const pull = () => void window.aw.storageMoves!().then((m) => live && setMoves(m)).catch(() => undefined);
+    pull();
+    const off = window.aw.onStorageProgress?.(pull);
+    const timer = setInterval(pull, movesActive ? 1000 : 5000);
+    return () => {
+      live = false;
+      off?.();
+      clearInterval(timer);
+    };
+  }, [movesActive]);
+  const movingNow = moves.find((m) => m.status === "running") ?? null;
   const [created, setCreated] = useState<{ slug: string | null; name: string } | null>(null);
 
   // Re-sync with a bootstrap that is already running (e.g. window re-opened)
@@ -203,13 +222,15 @@ export function Picker({ state }: { state: AuthState }) {
                   <WorkspaceRow
                     key={ws.name}
                     ws={ws}
+                    move={moves.find((m) => m.slug === ws.name) ?? null}
+                    onDismissMove={() => void window.aw.storageMoveDismiss?.(ws.name).then(() => setMoves((cur) => cur.filter((m) => m.slug !== ws.name)))}
                     onStop={window.aw.stopLocalWorkspace ? async () => {
                       setNotice(null);
                       const r = await window.aw.stopLocalWorkspace!(ws.name);
                       if (!r.ok) setNotice(r.error ?? "Could not stop the workspace.");
                     } : undefined}
                     onRemove={() => setRemoval({ ws, busy: false, error: null })}
-                    removeDisabled={removal?.busy === true}
+                    removeDisabled={removal?.busy === true || movingNow !== null}
                     onUpgrade={() => setUpgrade({ ws, error: null })}
                     onStorage={window.aw.storageInfo ? () => setStorage({ ws }) : undefined}
                     onFinish={async () => {
@@ -325,8 +346,12 @@ function WorkspaceRow({
   onStorage,
   removeDisabled,
   cloud,
+  move,
+  onDismissMove,
 }: {
   ws: WorkspaceInfo;
+  move?: StorageMoveState | null;
+  onDismissMove?: () => void;
   onFinish: () => void;
   onStop?: () => void;
   onRemove?: () => void;
@@ -381,11 +406,22 @@ function WorkspaceRow({
   );
   if (cloud) return open;
   const label = ws.display_name ?? ws.name;
+  // A move holds this workspace: no Start/Stop/Remove/Storage/Upgrade, one clear state instead.
+  if (move?.status === "running") {
+    return (
+      <div className="workspace-row pending" data-testid={`moving-${ws.name}`}>
+        <span>{label}</span>
+        <MoveProgress move={move} />
+      </div>
+    );
+  }
+  const result = move && <MoveResult move={move} onDismiss={() => onDismissMove?.()} />;
   if (ws.status === "running") {
     return (
       <div className="workspace-row" data-testid={`here-${ws.name}`}>
         {open}
         <span className="dim">Runs on {thisDevice()}</span>
+        {result}
         {links}
       </div>
     );
@@ -406,6 +442,7 @@ function WorkspaceRow({
         <button className="primary" onClick={onFinish}>
           Retry
         </button>
+        {result}
         {links}
       </div>
     );
@@ -417,6 +454,7 @@ function WorkspaceRow({
       <button className="primary" onClick={onFinish}>
         Start
       </button>
+      {result}
       {links}
     </div>
   );
