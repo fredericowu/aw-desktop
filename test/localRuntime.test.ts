@@ -85,6 +85,31 @@ describe("machineStart stale sockets", () => {
     ]);
   });
 
+  it("repeats `machine start` when the guest's sshd was not reachable in time (slow volume), and gives up after 3 tries", async () => {
+    const starts: number[] = [];
+    const fs: FsOps = { mkdirp() {}, writeFile() {}, readFile: () => null, isEmptyDir: () => true, rename() {}, listDir: () => [], exists: () => false, rmrf() {} };
+    const mk = (failures: number) => {
+      let n = 0;
+      return new LocalRuntime({ ...cfg, tmpRoot: "/tmp" }, {
+        fs,
+        sleep: async () => undefined,
+        run: async (cmd, args) => {
+          if (cmd === "/bin/ps") return ok("");
+          if (args[0] === "machine" && args[1] === "start") {
+            starts.push(++n);
+            if (n <= failures) return { code: 125, stdout: "", stderr: "Error: machine did not transition into running state: ssh error: machine is not listening on ssh port" };
+          }
+          return ok();
+        },
+      });
+    };
+    await expect(mk(2).machineStart("localaaa")).resolves.toBeUndefined();
+    expect(starts).toEqual([1, 2, 3]);
+    starts.length = 0;
+    await expect(mk(9).machineStart("localaaa")).rejects.toThrow(/not listening on ssh port/);
+    expect(starts).toEqual([1, 2, 3]);
+  });
+
   it("a failing guest-disk extension never stops the start", async () => {
     const fs: FsOps = { mkdirp() {}, writeFile() {}, readFile: () => null, isEmptyDir: () => true, rename() {}, listDir: () => [], exists: () => false, rmrf() {} };
     const rt = new LocalRuntime({ ...cfg, tmpRoot: "/tmp" }, { fs, run: async (_c, args) => (args.includes("ssh") ? { code: 255, stdout: "", stderr: "ssh down" } : ok()) });

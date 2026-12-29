@@ -111,6 +111,10 @@ export const hostProbes: TargetProbes = {
     }
     return null;
   },
+  flush: () =>
+    process.platform === "win32"
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => execFile("/bin/sync", [], { timeout: 180_000 }, () => resolve())),
   freeBytes: (path) => {
     try {
       const s = statfsSync(path);
