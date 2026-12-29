@@ -56,11 +56,9 @@ export function Picker({ state }: { state: AuthState }) {
     let live = true;
     const pull = () => void window.aw.storageMoves!().then((m) => live && setMoves(m)).catch(() => undefined);
     pull();
-    const off = window.aw.onStorageProgress?.(pull);
     const timer = setInterval(pull, movesActive ? 1000 : 5000);
     return () => {
       live = false;
-      off?.();
       clearInterval(timer);
     };
   }, [movesActive]);

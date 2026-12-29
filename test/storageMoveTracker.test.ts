@@ -77,4 +77,28 @@ describe("StorageMoveTracker", () => {
     expect(tr.snapshot("w1")?.status).toBe("done");
     expect(tr.snapshot("w1")?.percent).toBeNull();
   });
+
+  it("rate and ETA go unknown when no bytes arrive for a while", () => {
+    const { tr, tick } = make();
+    tr.begin("w1", "/Volumes/X");
+    tr.progress({ slug: "w1", phase: "copying", doneBytes: 0, totalBytes: 100 });
+    tick(2000);
+    tr.progress({ slug: "w1", phase: "copying", doneBytes: 10, totalBytes: 100 });
+    expect(tr.snapshot("w1")!.etaSec).not.toBeNull();
+    tick(30_000);
+    const s = tr.snapshot("w1")!;
+    expect([s.rateBytesPerSec, s.etaSec]).toEqual([null, null]);
+  });
+
+  it("chunk-rate progress is coalesced so the window keeps its span", () => {
+    const { tr, tick } = make();
+    tr.begin("w1", "/Volumes/X");
+    for (let i = 0; i < 2000; i++) {
+      tick(10);
+      tr.progress({ slug: "w1", phase: "copying", doneBytes: i * 10, totalBytes: 1_000_000 });
+    }
+    // 20 s of events at 10 ms: a 400-sample cap would only span 4 s; coalesced it spans the whole window.
+    expect(tr.snapshot("w1")!.rateBytesPerSec).toBe(1000);
+    expect((tr as unknown as { entries: Map<string, { samples: unknown[] }> }).entries.get("w1")!.samples.length).toBeLessThan(60);
+  });
 });

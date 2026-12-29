@@ -4,6 +4,10 @@ import type { StorageMoveState, StorageProgress } from "../shared/types";
 
 const WINDOW_MS = 30_000;
 const MAX_SAMPLES = 400;
+/** Progress arrives per copied chunk; keep about one sample per this many ms so the window really spans WINDOW_MS. */
+const MIN_SAMPLE_GAP_MS = 500;
+/** No new bytes for this long: the rate and ETA are unknown, not the last value. */
+const STALL_MS = 10_000;
 
 interface Entry {
   slug: string;
@@ -48,7 +52,9 @@ export class StorageMoveTracker {
     e.doneBytes = p.doneBytes ?? 0;
     e.totalBytes = p.totalBytes ?? e.totalBytes;
     if (p.doneBytes !== undefined) {
-      e.samples.push({ t, bytes: p.doneBytes });
+      const n = e.samples.length;
+      if (n >= 2 && t - e.samples[n - 2].t < MIN_SAMPLE_GAP_MS) e.samples[n - 1] = { t, bytes: p.doneBytes };
+      else e.samples.push({ t, bytes: p.doneBytes });
       while (e.samples.length > MAX_SAMPLES || (e.samples.length > 2 && t - e.samples[0].t > WINDOW_MS)) e.samples.shift();
     }
   }
@@ -85,7 +91,7 @@ export class StorageMoveTracker {
     if (e.status === "running" && counted && e.samples.length >= 2) {
       const a = e.samples[0];
       const b = e.samples[e.samples.length - 1];
-      if (b.t > a.t && b.bytes >= a.bytes) rate = ((b.bytes - a.bytes) * 1000) / (b.t - a.t);
+      if (b.t > a.t && b.bytes >= a.bytes && this.now() - b.t <= STALL_MS) rate = ((b.bytes - a.bytes) * 1000) / (b.t - a.t);
     }
     const remaining = Math.max(0, e.totalBytes - e.doneBytes);
     return {
