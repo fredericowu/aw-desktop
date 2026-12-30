@@ -797,6 +797,9 @@ export class LocalRuntime {
         await this.machineCmd(id, ["machine", "start", machineName(id)], 300_000);
         break;
       } catch (err) {
+        // Keep what the failed boot left behind BEFORE the helpers are killed and the next start overwrites the logs: without it a
+        // boot that failed on an external volume can never be told apart afterwards (the Mac mini AW Disk move, card 4455bf3b).
+        if (this.plat.dataLayout === "host") await this.captureBootFailure(id, attempt, err).catch(() => undefined);
         // A guest that hangs while booting leaves krunkit and gvproxy running after podman gave up: nothing else would ever stop them.
         if (this.plat.dataLayout === "host") await this.killMachineHelpers(id).catch(() => false);
         // The guest was too slow to open sshd before gvproxy's own deadline, which is what a VM disk on a busy or slow-to-answer
@@ -829,6 +832,24 @@ export class LocalRuntime {
     } catch (err) {
       console.warn(`[localRuntime] ${machineName(id)}: could not extend the guest filesystem to the disk size: ${String(err)}`);
     }
+  }
+  /** Copy the VM console log, gvproxy log, the helper processes and the load into `<tmp>/boot-failures/<stamp>-attemptN/`.
+   * Best effort and never throws: it is evidence, not a step. */
+  private async captureBootFailure(id: string, attempt: number, err: unknown): Promise<void> {
+    const p = this.prepare(id);
+    const dir = join(p.tmp, "boot-failures", `${new Date().toISOString().replace(/[:.]/g, "-")}-attempt${attempt}`);
+    this.fs.mkdirp(dir);
+    this.fs.writeFile(join(dir, "error.txt"), String(err));
+    for (const f of [`${machineName(id)}.log`, "gvproxy.log"]) {
+      const text = this.fs.readFile(join(p.tmp, "podman", f));
+      if (text !== null) this.fs.writeFile(join(dir, f), text);
+    }
+    const env = { PATH: "/bin:/usr/bin" };
+    const ps = await this.run("/bin/ps", ["-axo", "pid=,etime=,command="], { env, timeoutMs: 15_000 });
+    const helpers = ps.stdout.split("\n").filter((l) => /krunkit|gvproxy|vfkit/.test(l));
+    const up = await this.run("/usr/bin/uptime", [], { env, timeoutMs: 5_000 }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+    this.fs.writeFile(join(dir, "processes.txt"), `${up.stdout}\n${helpers.join("\n")}\n`);
+    console.warn(`[localRuntime] ${machineName(id)}: start ${attempt} failed; logs kept in ${dir}`);
   }
   /** macOS: keep the virtio-fs Source of the machine's mounts at the real path (see machineGuard.ts). Best effort: a missing
    * config (machine not created yet) or an unresolvable target changes nothing, and the start reports the real problem. */
