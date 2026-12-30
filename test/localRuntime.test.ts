@@ -110,6 +110,27 @@ describe("machineStart stale sockets", () => {
     expect(starts).toEqual([1, 2, 3]);
   });
 
+  it("keeps the failed boot's logs before the next attempt overwrites them", async () => {
+    const written: Record<string, string> = {};
+    const fs: FsOps = { mkdirp() {}, writeFile: (p, d) => void (written[p] = d), readFile: (p) => (p.endsWith("/podman/aw-localaaa.log") ? "console text" : null), isEmptyDir: () => true, rename() {}, listDir: () => [], exists: () => false, rmrf() {} };
+    let n = 0;
+    let psCalls = 0;
+    const rt = new LocalRuntime({ ...cfg, tmpRoot: "/tmp" }, {
+      fs,
+      sleep: async () => undefined,
+      run: async (cmd, args) => {
+        if (cmd === "/bin/ps") return ok(++psCalls === 1 ? "12 00:05 /x/krunkit --disk aw-localaaa\n" : "");
+        if (args[0] === "machine" && args[1] === "start" && ++n === 1) return { code: 125, stdout: "", stderr: "Error: machine did not transition into running state: ssh error: ssh: handshake failed: EOF" };
+        return ok();
+      },
+    });
+    await rt.machineStart("localaaa");
+    const keys = Object.keys(written);
+    expect(keys.some((k) => /boot-failures\/.*-attempt1\/aw-localaaa\.log$/.test(k) && written[k] === "console text")).toBe(true);
+    expect(keys.some((k) => /attempt1\/error\.txt$/.test(k) && /handshake failed: EOF/.test(written[k] ?? ""))).toBe(true);
+    expect(keys.some((k) => /attempt1\/processes\.txt$/.test(k) && /krunkit/.test(written[k] ?? ""))).toBe(true);
+  });
+
   it("a failing guest-disk extension never stops the start", async () => {
     const fs: FsOps = { mkdirp() {}, writeFile() {}, readFile: () => null, isEmptyDir: () => true, rename() {}, listDir: () => [], exists: () => false, rmrf() {} };
     const rt = new LocalRuntime({ ...cfg, tmpRoot: "/tmp" }, { fs, run: async (_c, args) => (args.includes("ssh") ? { code: 255, stdout: "", stderr: "ssh down" } : ok()) });
